@@ -139,13 +139,20 @@ class App:
             if isinstance(w, tk.Toplevel):
                 continue
             w.destroy()
+        new_w = int(680 * max(1.0, self.scale))
+        new_h = int(600 * max(1.0, self.scale))
         self._win_state = theme.WindowState(
             'main',
             min_w=int(600 * max(1.0, self.scale)),
             min_h=int(520 * max(1.0, self.scale)),
-            default_w=int(680 * max(1.0, self.scale)),
-            default_h=int(600 * max(1.0, self.scale)),
+            default_w=new_w,
+            default_h=new_h,
         )
+        prefs = theme.load_prefs()
+        windows = prefs.get('windows')
+        if isinstance(windows, dict):
+            windows.pop('main', None)
+            theme.save_prefs(prefs)
         self._win_state.apply(self.root)
         self._build()
 
