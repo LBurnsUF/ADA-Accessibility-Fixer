@@ -56,7 +56,7 @@ def migrate_legacy_prefs():
 BG  = '#1e1e2e'  # window background
 BG2 = '#2a2a3d'  # raised surface
 FG  = '#cdd6f4'  # primary text
-DIM = '#9399b2'  # secondary text
+DIM = '#b0b8d1'  # secondary text
 ACC = '#89b4fa'  # accent / interactive
 GRN = '#a6e3a1'  # success
 RED = '#f38ba8'  # error

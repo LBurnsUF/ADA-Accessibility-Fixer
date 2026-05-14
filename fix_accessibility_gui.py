@@ -152,7 +152,7 @@ class App:
     def _row(self, label, var, cmd):
         f = tk.Frame(self.root, bg=C['BG']); f.pack(fill='x', padx=20, pady=(8, 0))
         tk.Label(f, text=label, font=self.FS, fg=C['DIM'], bg=C['BG'],
-                 width=12, anchor='w').pack(side='left')
+                 anchor='w').pack(side='left', padx=(0, 8))
         tk.Entry(f, textvariable=var, font=self.F, bg=C['BG2'], fg=C['FG'],
                  insertbackground=C['FG'], relief='flat', highlightthickness=1,
                  highlightcolor=C['ACC'], highlightbackground=C['BDR']
@@ -164,7 +164,7 @@ class App:
     def _entry_row(self, label, var):
         f = tk.Frame(self.root, bg=C['BG']); f.pack(fill='x', padx=20, pady=(8, 0))
         tk.Label(f, text=label, font=self.FS, fg=C['DIM'], bg=C['BG'],
-                 width=12, anchor='w').pack(side='left')
+                 anchor='w').pack(side='left', padx=(0, 8))
         tk.Entry(f, textvariable=var, font=self.F, bg=C['BG2'], fg=C['FG'],
                  insertbackground=C['FG'], relief='flat', highlightthickness=1,
                  highlightcolor=C['ACC'], highlightbackground=C['BDR']
