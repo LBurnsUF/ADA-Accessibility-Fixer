@@ -1,0 +1,4 @@
+lxml
+pikepdf
+PyMuPDF
+Pillow
