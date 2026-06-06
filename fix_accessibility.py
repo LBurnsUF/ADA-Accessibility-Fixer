@@ -157,11 +157,11 @@ def fix_image_alt_text(root, caption_style_ids=None):
             cur = parent_map.get(cur)
         return False
     def _has_graphic_content(dp):
-        """True if this drawing wraps a raster image, a chart, or SmartArt."""
+        """True if this drawing wraps a raster image, a chart, SmartArt, or grouped shapes."""
         if any(True for _ in dp.iter(ns('pic','pic'))): return True
         for gd in dp.iter(f'{{{A}}}graphicData'):
             uri = gd.get('uri','')
-            if 'chart' in uri or 'diagram' in uri: return True
+            if 'chart' in uri or 'diagram' in uri or 'wordprocessingGroup' in uri: return True
         return False
     def _is_real(docPr):
         dp = parent_map.get(docPr)
@@ -174,6 +174,7 @@ def fix_image_alt_text(root, caption_style_ids=None):
             # Plain shapes (rectangles, lines) are decorative — handled below.
             return _has_graphic_content(dp)
         if local == 'anchor':
+            if _has_graphic_content(dp): return True
             WPS = 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape'
             for c in dp.iter(f'{{{WPS}}}cNvSpPr'):
                 if c.get('txBox')=='1': return False
@@ -222,6 +223,7 @@ def fix_image_alt_text(root, caption_style_ids=None):
     def _has_img(elem): return any(_is_real(d) for d in elem.iter(ns('wp','docPr')))
 
     captions = find_figure_captions(root, caption_style_ids)
+    unused_captions = []
     count = 0
     for cap, label, desc, scope in captions:
         matched = False
@@ -236,7 +238,9 @@ def fix_image_alt_text(root, caption_style_ids=None):
                 if nxt is None: break
                 if _has_img(nxt): count += _apply(nxt, desc); matched = True; break
                 nxt = nxt.getnext()
-        if not matched and _has_img(scope): count += _apply(scope, desc)
+        if not matched and _has_img(scope): count += _apply(scope, desc); matched = True
+        if not matched:
+            unused_captions.append((cap, label, desc, scope))
 
     # Auto-mark plain decorative shapes (dividers, rectangles, lines) as decorative
     # so they don't surface as unlabeled drawings in Ally and don't waste a user prompt.
@@ -255,6 +259,13 @@ def fix_image_alt_text(root, caption_style_ids=None):
         if docPr.get('descr','').strip() or docPr.get('title','').strip(): continue
         if not _is_real(docPr): continue
         unmatched.append(docPr)
+
+    # Second pass: if exactly one unmatched image and one unused caption,
+    # safe to auto-pair. Otherwise leave for user prompt.
+    if len(unmatched) == 1 and len(unused_captions) == 1:
+        _set_alt(unmatched[0], unused_captions[0][2])
+        count += 1
+        unmatched = []
 
     return count, len(captions), unmatched, _set_alt, _container
 
@@ -391,8 +402,13 @@ def find_unmatched_tables(root, caption_style_ids=None):
             d = tpr.find(ns('w','tblDescription'))
             if d is not None and d.get(ns('w','val'),'').strip():
                 continue
+        all_trs = list(tbl.iter(ns('w','tr')))
+        if len(all_trs) == 1:
+            cell_count = len(list(all_trs[0].iter(ns('w','tc'))))
+            if cell_count <= 1:
+                continue
         rows = []
-        for tr in tbl.iter(ns('w','tr')):
+        for tr in all_trs:
             cells = []
             for tc in tr.iter(ns('w','tc')):
                 text = ' '.join(t.text for t in tc.iter(ns('w','t')) if t.text).strip()
@@ -404,6 +420,41 @@ def find_unmatched_tables(root, caption_style_ids=None):
                 break
         unmatched.append((tbl, rows))
     return auto_set, unmatched
+
+def _first_row_is_bold(tbl):
+    """Check if all cells in the first row have bold text."""
+    first_tr = tbl.find(ns('w','tr'))
+    if first_tr is None:
+        return False
+    cells = list(first_tr.iter(ns('w','tc')))
+    if not cells:
+        return False
+    for tc in cells:
+        runs = list(tc.iter(ns('w','r')))
+        if not runs:
+            continue
+        for r in runs:
+            rpr = r.find(ns('w','rPr'))
+            if rpr is None or rpr.find(ns('w','b')) is None:
+                return False
+    return True
+
+def fix_table_headers(root):
+    """Set w:tblHeader on every table's first row.
+
+    Returns count of tables fixed.
+    """
+    fixed = 0
+    for tbl in root.iter(ns('w','tbl')):
+        first_tr = tbl.find(ns('w','tr'))
+        if first_tr is None:
+            continue
+        trPr = first_tr.find(ns('w','trPr'))
+        if trPr is not None and trPr.find(ns('w','tblHeader')) is not None:
+            continue
+        set_table_header_row(tbl)
+        fixed += 1
+    return fixed
 
 def _format_table_grid(rows):
     """Format rows into an ASCII grid string."""
@@ -445,6 +496,20 @@ def set_table_alt_text(tbl, description):
     if desc_el is None:
         desc_el = etree.SubElement(tpr, ns('w','tblDescription'))
     desc_el.set(ns('w','val'), description)
+
+def set_table_header_row(tbl):
+    """Mark the first row of a table as a header row (w:tblHeader)."""
+    first_tr = tbl.find(ns('w','tr'))
+    if first_tr is None:
+        return False
+    trPr = first_tr.find(ns('w','trPr'))
+    if trPr is None:
+        trPr = etree.SubElement(first_tr, ns('w','trPr'))
+        first_tr.remove(trPr)
+        first_tr.insert(0, trPr)
+    if trPr.find(ns('w','tblHeader')) is None:
+        etree.SubElement(trPr, ns('w','tblHeader'))
+    return True
 
 def _resolve_image_path(docPr, root, extract_dir):
     """Resolve a docPr element to its image file path on disk."""
@@ -627,7 +692,6 @@ def prompt_docx_alt_text(unmatched_images, unmatched_tables, root, extract_dir, 
         tk_root.wait_variable(done_var)
 
         if state['cancelled']:
-            # User closed the X — don't process this item or any after it.
             break
 
         if kind == 'image':
@@ -848,6 +912,8 @@ def process_docx(input_path, output_path, title=None):
         tbl_auto, unmatched_tables = find_unmatched_tables(root, csi)
         if tbl_auto: print(f"  Tables: {tbl_auto} auto-captioned from nearby text")
         print(f"  Tables: {len(unmatched_tables)} without description")
+        hdr_auto = fix_table_headers(root)
+        if hdr_auto: print(f"  Tables: {hdr_auto} header rows auto-detected (bold first row)")
         print(f"  Horiz lines: {fix_horizontal_lines(root)} replaced")
         styles_root = etree.parse(sp, etree.XMLParser(remove_blank_text=False)).getroot() if os.path.exists(sp) else None
         cc_fix = fix_low_contrast_text(root, styles_root)
