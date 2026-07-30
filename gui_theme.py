@@ -117,12 +117,14 @@ class WindowState:
     preserving the on-screen position.
     """
 
-    def __init__(self, key, min_w=400, min_h=300, default_w=640, default_h=480):
+    def __init__(self, key, min_w=400, min_h=300, default_w=640, default_h=480,
+                 default_zoomed=False):
         self.key = key
         self.min_w = int(min_w)
         self.min_h = int(min_h)
         self.default_w = int(default_w)
         self.default_h = int(default_h)
+        self._default_zoomed = default_zoomed
         self._latest = None
 
     def _normalize(self, g):
@@ -155,14 +157,23 @@ class WindowState:
             toplevel.geometry(geom)
         except tk.TclError:
             pass
+        zoomed = windows.get(f'{self.key}_zoomed', self._default_zoomed)
+        if zoomed:
+            try:
+                toplevel.state('zoomed')
+            except tk.TclError:
+                pass
         self._latest = geom
+        self._zoomed = zoomed
         self._saved_on_destroy = False
 
         def _on_configure(e, w=toplevel):
             if e.widget is not w:
                 return
             try:
-                self._latest = w.geometry()
+                self._zoomed = (w.state() == 'zoomed')
+                if not self._zoomed:
+                    self._latest = w.geometry()
             except tk.TclError:
                 pass
 
@@ -185,4 +196,5 @@ class WindowState:
             windows = {}
             prefs['windows'] = windows
         windows[self.key] = self._latest
+        windows[f'{self.key}_zoomed'] = self._zoomed
         save_prefs(prefs)

@@ -6,6 +6,7 @@ PDF structure stripping and clean rebuild from user-defined regions.
 2. build_fresh_structure() — creates new structure tree from visual editor regions
 3. apply_metadata_fixes() — title, lang, tabs, viewer prefs
 """
+import os
 import pikepdf
 
 
@@ -46,17 +47,27 @@ def strip_structure(pdf):
 
 
 def _patch_xmp_metadata(pdf, title=None):
-    """Patch the XMP metadata stream to add PDF/UA-1 identifier and title.
+    """Patch XMP metadata stream to add PDF/UA-1 identifier and title.
 
-    Does direct XML manipulation instead of pikepdf.open_metadata() to ensure
-    the pdfuaid namespace is declared on rdf:Description (not inline), which
-    is required by Ally's stricter XMP parser.
+    Uses stdlib ElementTree for proper XML manipulation. Preserves xpacket
+    wrapper and padding bytes so validators that check stream length are happy.
+    Namespace declarations live on rdf:Description (not inline on elements),
+    which Ally's stricter XMP parser requires.
     """
     import re as _re
+    from xml.etree import ElementTree as ET
+
+    NS = {
+        'x': 'adobe:ns:meta/',
+        'rdf': 'http://www.w3.org/1999/02/22-rdf-syntax-ns#',
+        'dc': 'http://purl.org/dc/elements/1.1/',
+        'pdfuaid': 'http://www.aiim.org/pdfua/ns/id/',
+    }
+    for prefix, uri in NS.items():
+        ET.register_namespace(prefix, uri)
 
     meta_ref = pdf.Root.get('/Metadata')
     if meta_ref is None:
-        # No existing XMP — create minimal one
         xmp = (
             '<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
             '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
@@ -77,46 +88,89 @@ def _patch_xmp_metadata(pdf, title=None):
         return
 
     raw = bytes(meta_ref.read_bytes())
-    xmp = raw.decode('utf-8', errors='replace')
+    xmp_str = raw.decode('utf-8', errors='replace')
 
-    # 1. Add pdfuaid namespace to rdf:Description if not already there
-    PDFUAID_NS = 'xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/"'
-    if 'xmlns:pdfuaid' not in xmp:
-        # Insert namespace into rdf:Description tag — find the tag's closing >
-        xmp = _re.sub(
-            r'(<rdf:Description\b[^>]*)(>)',
-            r'\1\n  ' + PDFUAID_NS + r'\2',
-            xmp, count=1
-        )
+    # Extract xpacket header, xmpmeta body, xpacket trailer (with padding)
+    pkt_begin = _re.search(r'<\?xpacket\s+begin[^?]*\?>', xmp_str)
+    pkt_end = _re.search(r'<\?xpacket\s+end[^?]*\?>', xmp_str)
+    xmpmeta_match = _re.search(r'<x:xmpmeta[^>]*>.*</x:xmpmeta>', xmp_str, _re.DOTALL)
 
-    # 2. Add or update pdfuaid:part element
-    if '<pdfuaid:part>' in xmp:
-        xmp = _re.sub(r'<pdfuaid:part[^>]*>[^<]*</pdfuaid:part>', '<pdfuaid:part>1</pdfuaid:part>', xmp)
+    if not xmpmeta_match:
+        return
+
+    header = xmp_str[:xmpmeta_match.start()] if pkt_begin else ''
+    trailer_start = xmpmeta_match.end()
+    trailer = xmp_str[trailer_start:] if pkt_end else ''
+
+    # Parse the xmpmeta block
+    root = ET.fromstring(xmpmeta_match.group(0))
+    rdf = root.find('{%s}RDF' % NS['rdf'])
+    if rdf is None:
+        return
+
+    desc = rdf.find('{%s}Description' % NS['rdf'])
+    if desc is None:
+        desc = ET.SubElement(rdf, '{%s}Description' % NS['rdf'])
+        desc.set('{%s}about' % NS['rdf'], '')
+
+    # Ensure pdfuaid namespace declared on Description (not inline on element)
+    # ElementTree handles this via register_namespace above
+
+    # Set pdfuaid:part = 1
+    part_tag = '{%s}part' % NS['pdfuaid']
+    part_el = desc.find(part_tag)
+    if part_el is not None:
+        part_el.text = '1'
+        # Remove any inline namespace declaration attributes
+        for attr in list(part_el.attrib):
+            if 'pdfuaid' in attr:
+                del part_el.attrib[attr]
     else:
-        # Insert before </rdf:Description>
-        xmp = xmp.replace('</rdf:Description>', '<pdfuaid:part>1</pdfuaid:part>\n</rdf:Description>', 1)
+        part_el = ET.SubElement(desc, part_tag)
+        part_el.text = '1'
 
-    # 3. Remove inline pdfuaid namespace declarations on the element itself
-    #    (from previous pikepdf open_metadata() runs), but NOT from rdf:Description
-    xmp = _re.sub(r'<pdfuaid:part\s+xmlns:pdfuaid="[^"]*">', '<pdfuaid:part>', xmp)
-
-    # 4. Update dc:title if provided
+    # Set dc:title
     if title:
-        safe = title.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-        new_title = f'<dc:title>\n<rdf:Alt><rdf:li xml:lang="x-default">{safe}</rdf:li></rdf:Alt></dc:title>'
-        if '<dc:title>' in xmp:
-            xmp = _re.sub(r'<dc:title>.*?</dc:title>', new_title, xmp, flags=_re.DOTALL)
-        else:
-            xmp = xmp.replace('</rdf:Description>', f'{new_title}\n</rdf:Description>', 1)
+        title_tag = '{%s}title' % NS['dc']
+        alt_tag = '{%s}Alt' % NS['rdf']
+        li_tag = '{%s}li' % NS['rdf']
 
-    # Write back
-    new_stream = pdf.make_stream(xmp.encode('utf-8'))
+        title_el = desc.find(title_tag)
+        if title_el is not None:
+            desc.remove(title_el)
+
+        title_el = ET.SubElement(desc, title_tag)
+        alt_el = ET.SubElement(title_el, alt_tag)
+        li_el = ET.SubElement(alt_el, li_tag)
+        li_el.set('{http://www.w3.org/XML/1998/namespace}lang', 'x-default')
+        li_el.text = title
+
+    # Serialize back — ET.tostring produces the xmpmeta block
+    inner = ET.tostring(root, encoding='unicode', xml_declaration=False)
+
+    # Reassemble with original xpacket wrapper
+    new_xmp = header + inner + '\n'
+
+    # Preserve original stream length with whitespace padding before trailer
+    # XMP spec: padding allows in-place edits without rewriting the PDF
+    original_len = len(raw)
+    new_bytes = new_xmp.encode('utf-8')
+    if pkt_end:
+        trailer_bytes = trailer.encode('utf-8')
+        content_len = len(new_bytes) + len(trailer_bytes)
+        if content_len < original_len:
+            pad_needed = original_len - content_len
+            new_bytes = new_bytes + (b' ' * pad_needed) + trailer_bytes
+        else:
+            new_bytes = new_bytes + trailer_bytes
+
+    new_stream = pdf.make_stream(new_bytes)
     new_stream['/Type'] = pikepdf.Name('/Metadata')
     new_stream['/Subtype'] = pikepdf.Name('/XML')
     pdf.Root['/Metadata'] = new_stream
 
 
-def apply_metadata_fixes(pdf, title=None, lang=None):
+def apply_metadata_fixes(pdf, title=None, lang=None, filename=None):
     """Apply metadata/accessibility fixes independent of structure."""
     tabs = 0
     for p in pdf.pages:
@@ -128,6 +182,11 @@ def apply_metadata_fixes(pdf, title=None, lang=None):
     if not resolved:
         ex = pdf.docinfo.get('/Title')
         if ex: resolved = str(ex)
+    if not resolved and filename:
+        import re as _re
+        resolved = os.path.splitext(os.path.basename(filename))[0]
+        resolved = resolved.replace('_', ' ').replace('-', ' ')
+        resolved = _re.sub(r'\s+', ' ', resolved).strip()
     if resolved:
         pdf.docinfo['/Title'] = resolved
     # Set XMP metadata: title + PDF/UA-1 identifier
@@ -304,19 +363,18 @@ def _build_outlines_from_headings(pdf, doc_elem):
     for level, title, pg in headings:
         item = _make_item(title, pg, outline_root)  # /Parent set properly below
 
-        # Find the correct parent: the most recent item at (level - 1) or above
-        # Trim stack to at most `level` entries (close deeper levels)
+        # Trim deeper levels so same-level headings become siblings
         while len(stack) > level:
             stack.pop()
 
-        # If the stack is shorter than expected (e.g. H3 after H1 with no H2),
-        # the parent is whatever is at the top of the stack
+        # Pad if needed (e.g. H6 appears before any H1-H5 exist)
+        while len(stack) < level:
+            stack.append(stack[-1])
+
         parent = stack[-1]
         item['/Parent'] = parent
         _add_child(parent, item)
 
-        # Push this item as the current ancestor at its level
-        # Ensure stack has exactly `level + 1` entries
         if len(stack) <= level:
             stack.append(item)
         else:

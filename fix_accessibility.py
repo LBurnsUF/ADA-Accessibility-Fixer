@@ -149,6 +149,7 @@ def find_figure_captions(root, caption_style_ids=None):
 def fix_image_alt_text(root, caption_style_ids=None):
     MC = NSMAP['mc']
     A = NSMAP['a']
+    R = NSMAP['r']
     parent_map = {c: p for p in root.iter() for c in p}
     def _in_fallback(dp):
         cur = dp
@@ -157,11 +158,17 @@ def fix_image_alt_text(root, caption_style_ids=None):
             cur = parent_map.get(cur)
         return False
     def _has_graphic_content(dp):
-        """True if this drawing wraps a raster image, a chart, SmartArt, or grouped shapes."""
+        """True if this drawing wraps a raster image, a chart, or SmartArt diagram."""
         if any(True for _ in dp.iter(ns('pic','pic'))): return True
         for gd in dp.iter(f'{{{A}}}graphicData'):
             uri = gd.get('uri','')
-            if 'chart' in uri or 'diagram' in uri or 'wordprocessingGroup' in uri: return True
+            if 'chart' in uri or 'diagram' in uri: return True
+        return False
+    def _is_vector_group(dp):
+        """True if this drawing is a wordprocessingGroup with no raster images."""
+        for gd in dp.iter(f'{{{A}}}graphicData'):
+            if 'wordprocessingGroup' in gd.get('uri', ''):
+                return not any(True for _ in dp.iter(ns('pic','pic')))
         return False
     def _is_real(docPr):
         dp = parent_map.get(docPr)
@@ -242,32 +249,68 @@ def fix_image_alt_text(root, caption_style_ids=None):
         if not matched:
             unused_captions.append((cap, label, desc, scope))
 
-    # Auto-mark plain decorative shapes (dividers, rectangles, lines) as decorative
-    # so they don't surface as unlabeled drawings in Ally and don't waste a user prompt.
+    # Auto-mark decorative: plain inline shapes AND pure-vector groups
+    # (groups with no raster images can't be previewed, so no point prompting)
     auto_dec = 0
+    auto_grp = 0
     for docPr in root.iter(ns('wp','docPr')):
         if docPr.get('descr','').strip() or docPr.get('title','').strip(): continue
+        dp = parent_map.get(docPr)
+        if dp is not None and _is_vector_group(dp):
+            mark_decorative(docPr, _container)
+            auto_grp += 1
+            continue
         if _is_decorative_inline_shape(docPr):
             mark_decorative(docPr, _container)
             auto_dec += 1
     if auto_dec:
         print(f"  Shapes: {auto_dec} decorative drawing(s) auto-marked")
+    if auto_grp:
+        print(f"  Groups: {auto_grp} vector-only group(s) auto-marked decorative")
 
-    # Collect unmatched images (no alt text yet) instead of marking decorative
+    # Collect unmatched images (no alt text yet) instead of marking decorative.
+    # Dedupe by embedded image rId so the user isn't prompted twice for the
+    # same image stored as both inline and anchor (common in Word exam docs).
+    def _get_rid(docPr):
+        c = _container(docPr)
+        if c is None: return None
+        for blip in c.iter(f'{{{A}}}blip'):
+            rid = blip.get(f'{{{R}}}embed')
+            if rid: return rid
+        return None
+
     unmatched = []
+    seen_rids = {}
+    unmatched_groups = {}
     for docPr in root.iter(ns('wp','docPr')):
         if docPr.get('descr','').strip() or docPr.get('title','').strip(): continue
         if not _is_real(docPr): continue
+        rid = _get_rid(docPr)
+        if rid and rid in seen_rids:
+            unmatched_groups.setdefault(rid, []).append(docPr)
+            continue
+        if rid: seen_rids[rid] = docPr
         unmatched.append(docPr)
+        if rid: unmatched_groups.setdefault(rid, []).append(docPr)
+
+    # Wrap _set_alt to propagate alt text to all copies sharing the same rId
+    _orig_set_alt = _set_alt
+    def _dedup_set_alt(docPr, desc):
+        _orig_set_alt(docPr, desc)
+        rid = _get_rid(docPr)
+        if rid:
+            for dup in unmatched_groups.get(rid, []):
+                if dup is not docPr:
+                    _orig_set_alt(dup, desc)
 
     # Second pass: if exactly one unmatched image and one unused caption,
     # safe to auto-pair. Otherwise leave for user prompt.
     if len(unmatched) == 1 and len(unused_captions) == 1:
-        _set_alt(unmatched[0], unused_captions[0][2])
+        _dedup_set_alt(unmatched[0], unused_captions[0][2])
         count += 1
         unmatched = []
 
-    return count, len(captions), unmatched, _set_alt, _container
+    return count, len(captions), unmatched, _dedup_set_alt, _container
 
 def fix_hyperlink_tooltips(root):
     n = 0
@@ -948,7 +991,7 @@ def fix_pdf_prepare(input_path, title=None, lang=None):
     sp, so = sat.strip_structure(pdf)
     print(f"  Stripped {so} marked content ops from {sp} pages")
 
-    meta = sat.apply_metadata_fixes(pdf, title=title, lang=lang)
+    meta = sat.apply_metadata_fixes(pdf, title=title, lang=lang, filename=input_path)
     print(f"  Metadata: lang={meta['lang']}, title=\"{meta['title'] or '(none)'}\"")
 
     print("  Checking text contrast...")

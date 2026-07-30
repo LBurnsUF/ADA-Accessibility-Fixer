@@ -212,16 +212,11 @@ class PageRemediationEditor:
         self.win.configure(bg=self.BG)
         theme.apply_icon(self.win)
 
-        # Window-state persistence: defaults to maximized on first run, but
-        # honors the user's last size/position thereafter.
         self._win_state = theme.WindowState(
             'page_editor', min_w=700, min_h=450, default_w=1280, default_h=800,
+            default_zoomed=True,
         )
-        prefs = theme.load_prefs()
-        had_saved = bool((prefs.get('windows') or {}).get('page_editor'))
         self._win_state.apply(self.win)
-        if not had_saved:
-            self.win.state('zoomed')  # first-run behavior: full screen
         self.win.protocol('WM_DELETE_WINDOW', self._done)
         self._full_img = self.page_img  # keep original for resize
         
@@ -1765,6 +1760,21 @@ def run_visual_remediation(pdf, input_path, profile=None):
                 suggested_modes[pi] = 'Edit'
         print(f"    Profile: {auto_count} auto-taggable, {total - auto_count} need review "
               f"({uncertain_count} flagged uncertain)")
+
+        # All pages auto-taggable — skip GUI entirely
+        if auto_count == total:
+            print(f"    All {total} pages auto-taggable, skipping visual editor")
+            for pi in range(total):
+                from pdf_profile import generate_auto_regions
+                analysis = page_analyses[pi]
+                page_height = fitz_doc[pi].rect.height
+                regions, leftover, leftover_alt = generate_auto_regions(
+                    analysis, page_height)
+                page_results[pi] = (regions, leftover, leftover_alt)
+            fitz_doc.close()
+            if owns_root:
+                root.destroy()
+            return page_results
 
     # Phase 1: Page overview selector (with pre-filled modes from profile)
     selector = PageOverviewSelector(root, fitz_doc, total,
