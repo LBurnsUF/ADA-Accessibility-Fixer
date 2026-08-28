@@ -149,7 +149,6 @@ def find_figure_captions(root, caption_style_ids=None):
 def fix_image_alt_text(root, caption_style_ids=None):
     MC = NSMAP['mc']
     A = NSMAP['a']
-    R = NSMAP['r']
     parent_map = {c: p for p in root.iter() for c in p}
     def _in_fallback(dp):
         cur = dp
@@ -158,17 +157,11 @@ def fix_image_alt_text(root, caption_style_ids=None):
             cur = parent_map.get(cur)
         return False
     def _has_graphic_content(dp):
-        """True if this drawing wraps a raster image, a chart, or SmartArt diagram."""
+        """True if this drawing wraps a raster image, a chart, or SmartArt."""
         if any(True for _ in dp.iter(ns('pic','pic'))): return True
         for gd in dp.iter(f'{{{A}}}graphicData'):
             uri = gd.get('uri','')
             if 'chart' in uri or 'diagram' in uri: return True
-        return False
-    def _is_vector_group(dp):
-        """True if this drawing is a wordprocessingGroup with no raster images."""
-        for gd in dp.iter(f'{{{A}}}graphicData'):
-            if 'wordprocessingGroup' in gd.get('uri', ''):
-                return not any(True for _ in dp.iter(ns('pic','pic')))
         return False
     def _is_real(docPr):
         dp = parent_map.get(docPr)
@@ -181,7 +174,6 @@ def fix_image_alt_text(root, caption_style_ids=None):
             # Plain shapes (rectangles, lines) are decorative — handled below.
             return _has_graphic_content(dp)
         if local == 'anchor':
-            if _has_graphic_content(dp): return True
             WPS = 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape'
             for c in dp.iter(f'{{{WPS}}}cNvSpPr'):
                 if c.get('txBox')=='1': return False
@@ -230,7 +222,6 @@ def fix_image_alt_text(root, caption_style_ids=None):
     def _has_img(elem): return any(_is_real(d) for d in elem.iter(ns('wp','docPr')))
 
     captions = find_figure_captions(root, caption_style_ids)
-    unused_captions = []
     count = 0
     for cap, label, desc, scope in captions:
         matched = False
@@ -245,72 +236,27 @@ def fix_image_alt_text(root, caption_style_ids=None):
                 if nxt is None: break
                 if _has_img(nxt): count += _apply(nxt, desc); matched = True; break
                 nxt = nxt.getnext()
-        if not matched and _has_img(scope): count += _apply(scope, desc); matched = True
-        if not matched:
-            unused_captions.append((cap, label, desc, scope))
+        if not matched and _has_img(scope): count += _apply(scope, desc)
 
-    # Auto-mark decorative: plain inline shapes AND pure-vector groups
-    # (groups with no raster images can't be previewed, so no point prompting)
+    # Auto-mark plain decorative shapes (dividers, rectangles, lines) as decorative
+    # so they don't surface as unlabeled drawings in Ally and don't waste a user prompt.
     auto_dec = 0
-    auto_grp = 0
     for docPr in root.iter(ns('wp','docPr')):
         if docPr.get('descr','').strip() or docPr.get('title','').strip(): continue
-        dp = parent_map.get(docPr)
-        if dp is not None and _is_vector_group(dp):
-            mark_decorative(docPr, _container)
-            auto_grp += 1
-            continue
         if _is_decorative_inline_shape(docPr):
             mark_decorative(docPr, _container)
             auto_dec += 1
     if auto_dec:
         print(f"  Shapes: {auto_dec} decorative drawing(s) auto-marked")
-    if auto_grp:
-        print(f"  Groups: {auto_grp} vector-only group(s) auto-marked decorative")
 
-    # Collect unmatched images (no alt text yet) instead of marking decorative.
-    # Dedupe by embedded image rId so the user isn't prompted twice for the
-    # same image stored as both inline and anchor (common in Word exam docs).
-    def _get_rid(docPr):
-        c = _container(docPr)
-        if c is None: return None
-        for blip in c.iter(f'{{{A}}}blip'):
-            rid = blip.get(f'{{{R}}}embed')
-            if rid: return rid
-        return None
-
+    # Collect unmatched images (no alt text yet) instead of marking decorative
     unmatched = []
-    seen_rids = {}
-    unmatched_groups = {}
     for docPr in root.iter(ns('wp','docPr')):
         if docPr.get('descr','').strip() or docPr.get('title','').strip(): continue
         if not _is_real(docPr): continue
-        rid = _get_rid(docPr)
-        if rid and rid in seen_rids:
-            unmatched_groups.setdefault(rid, []).append(docPr)
-            continue
-        if rid: seen_rids[rid] = docPr
         unmatched.append(docPr)
-        if rid: unmatched_groups.setdefault(rid, []).append(docPr)
 
-    # Wrap _set_alt to propagate alt text to all copies sharing the same rId
-    _orig_set_alt = _set_alt
-    def _dedup_set_alt(docPr, desc):
-        _orig_set_alt(docPr, desc)
-        rid = _get_rid(docPr)
-        if rid:
-            for dup in unmatched_groups.get(rid, []):
-                if dup is not docPr:
-                    _orig_set_alt(dup, desc)
-
-    # Second pass: if exactly one unmatched image and one unused caption,
-    # safe to auto-pair. Otherwise leave for user prompt.
-    if len(unmatched) == 1 and len(unused_captions) == 1:
-        _dedup_set_alt(unmatched[0], unused_captions[0][2])
-        count += 1
-        unmatched = []
-
-    return count, len(captions), unmatched, _dedup_set_alt, _container
+    return count, len(captions), unmatched, _set_alt, _container
 
 def fix_hyperlink_tooltips(root):
     n = 0
@@ -440,18 +386,19 @@ def find_unmatched_tables(root, caption_style_ids=None):
             continue
         if _in_fallback(tbl):
             continue
+        # Skip single-cell tables — layout elements used as section headers
+        tbl_rows = list(tbl.iterchildren(ns('w', 'tr')))
+        if len(tbl_rows) == 1:
+            tbl_cells = list(tbl_rows[0].iterchildren(ns('w', 'tc')))
+            if len(tbl_cells) == 1:
+                continue
         tpr = tbl.find(ns('w','tblPr'))
         if tpr is not None:
             d = tpr.find(ns('w','tblDescription'))
             if d is not None and d.get(ns('w','val'),'').strip():
                 continue
-        all_trs = list(tbl.iter(ns('w','tr')))
-        if len(all_trs) == 1:
-            cell_count = len(list(all_trs[0].iter(ns('w','tc'))))
-            if cell_count <= 1:
-                continue
         rows = []
-        for tr in all_trs:
+        for tr in tbl.iter(ns('w','tr')):
             cells = []
             for tc in tr.iter(ns('w','tc')):
                 text = ' '.join(t.text for t in tc.iter(ns('w','t')) if t.text).strip()
@@ -463,41 +410,6 @@ def find_unmatched_tables(root, caption_style_ids=None):
                 break
         unmatched.append((tbl, rows))
     return auto_set, unmatched
-
-def _first_row_is_bold(tbl):
-    """Check if all cells in the first row have bold text."""
-    first_tr = tbl.find(ns('w','tr'))
-    if first_tr is None:
-        return False
-    cells = list(first_tr.iter(ns('w','tc')))
-    if not cells:
-        return False
-    for tc in cells:
-        runs = list(tc.iter(ns('w','r')))
-        if not runs:
-            continue
-        for r in runs:
-            rpr = r.find(ns('w','rPr'))
-            if rpr is None or rpr.find(ns('w','b')) is None:
-                return False
-    return True
-
-def fix_table_headers(root):
-    """Set w:tblHeader on every table's first row.
-
-    Returns count of tables fixed.
-    """
-    fixed = 0
-    for tbl in root.iter(ns('w','tbl')):
-        first_tr = tbl.find(ns('w','tr'))
-        if first_tr is None:
-            continue
-        trPr = first_tr.find(ns('w','trPr'))
-        if trPr is not None and trPr.find(ns('w','tblHeader')) is not None:
-            continue
-        set_table_header_row(tbl)
-        fixed += 1
-    return fixed
 
 def _format_table_grid(rows):
     """Format rows into an ASCII grid string."""
@@ -540,19 +452,201 @@ def set_table_alt_text(tbl, description):
         desc_el = etree.SubElement(tpr, ns('w','tblDescription'))
     desc_el.set(ns('w','val'), description)
 
-def set_table_header_row(tbl):
-    """Mark the first row of a table as a header row (w:tblHeader)."""
-    first_tr = tbl.find(ns('w','tr'))
-    if first_tr is None:
+# ── Heading promotion & table header rows ─────────────────
+
+def get_heading_style_map(styles_root):
+    """Discover heading styles from styles.xml.
+
+    Returns {1: 'styleId', 2: 'styleId', ...} mapping heading level (1-based)
+    to the preferred style ID.
+
+    For each built-in heading (Heading1-9), finds paragraph styles directly
+    based on it that don't override the outline level to a different value.
+    This avoids false positives from styles that derive from headings for
+    formatting convenience (e.g. exercise or summary styles based on Heading2).
+    """
+    if styles_root is None:
+        return {1: 'Heading1'}
+
+    based_on = {}     # styleId -> parent styleId
+    direct_lvl = {}   # styleId -> outlineLvl (only if explicitly set)
+
+    for s in styles_root.iter(ns('w', 'style')):
+        sid = s.get(ns('w', 'styleId'), '')
+        stype = s.get(ns('w', 'type'), '')
+        if stype != 'paragraph' or not sid:
+            continue
+        b = s.find(ns('w', 'basedOn'))
+        if b is not None:
+            based_on[sid] = b.get(ns('w', 'val'), '')
+        pPr = s.find(ns('w', 'pPr'))
+        if pPr is not None:
+            ol = pPr.find(ns('w', 'outlineLvl'))
+            if ol is not None:
+                try:
+                    direct_lvl[sid] = int(ol.get(ns('w', 'val'), ''))
+                except ValueError:
+                    pass
+
+    result = {}
+    for level in range(1, 10):
+        builtin = f'Heading{level}'
+        expected_ol = level - 1
+        # Find custom styles directly based on this built-in heading
+        # that don't override outline level to a different value
+        custom = None
+        for sid, parent in based_on.items():
+            if parent != builtin or sid == builtin:
+                continue
+            if sid in direct_lvl and direct_lvl[sid] != expected_ol:
+                continue
+            custom = sid
+            break
+        if builtin in direct_lvl or custom:
+            result[level] = custom or builtin
+
+    if not result:
+        result[1] = 'Heading1'
+    return result
+
+def _all_heading_style_ids(styles_root):
+    """Return the set of ALL style IDs whose basedOn chain reaches a
+    built-in Heading1-9.  Used to skip existing headings during promotion."""
+    if styles_root is None:
+        return set()
+    based_on = {}
+    for s in styles_root.iter(ns('w', 'style')):
+        sid = s.get(ns('w', 'styleId'), '')
+        stype = s.get(ns('w', 'type'), '')
+        if stype != 'paragraph' or not sid:
+            continue
+        b = s.find(ns('w', 'basedOn'))
+        if b is not None:
+            based_on[sid] = b.get(ns('w', 'val'), '')
+    builtins = {f'Heading{i}' for i in range(1, 10)}
+    heading_ids = set(builtins)
+    changed = True
+    while changed:
+        changed = False
+        for sid, parent in based_on.items():
+            if sid not in heading_ids and parent in heading_ids:
+                heading_ids.add(sid)
+                changed = True
+    return heading_ids
+
+def _is_heading_style(style_id, heading_set=None):
+    if not style_id:
         return False
-    trPr = first_tr.find(ns('w','trPr'))
-    if trPr is None:
-        trPr = etree.SubElement(first_tr, ns('w','trPr'))
-        first_tr.remove(trPr)
-        first_tr.insert(0, trPr)
-    if trPr.find(ns('w','tblHeader')) is None:
-        etree.SubElement(trPr, ns('w','tblHeader'))
-    return True
+    if heading_set:
+        return style_id in heading_set
+    return False
+
+def convert_heading_tables(root, heading_style='Heading1'):
+    """Replace 1x1 tables (section-header boxes) with heading paragraphs."""
+    body = root.find(ns('w', 'body')) if root.tag != ns('w', 'body') else root
+    if body is None:
+        body = root
+    count = 0
+    for tbl in list(body.iterchildren(ns('w', 'tbl'))):
+        rows = list(tbl.iterchildren(ns('w', 'tr')))
+        if len(rows) != 1:
+            continue
+        cells = list(rows[0].iterchildren(ns('w', 'tc')))
+        if len(cells) != 1:
+            continue
+        paras = list(cells[0].iterchildren(ns('w', 'p')))
+        if not paras:
+            continue
+        parent = tbl.getparent()
+        idx = list(parent).index(tbl)
+        for i, p in enumerate(paras):
+            pPr = p.find(ns('w', 'pPr'))
+            if pPr is None:
+                pPr = etree.SubElement(p, ns('w', 'pPr'))
+                p.insert(0, pPr)
+            ps = pPr.find(ns('w', 'pStyle'))
+            if ps is None:
+                ps = etree.SubElement(pPr, ns('w', 'pStyle'))
+            ps.set(ns('w', 'val'), heading_style)
+            parent.insert(idx + i, p)
+        parent.remove(tbl)
+        count += 1
+    return count
+
+def promote_visual_headings(root, heading_style='Heading1', heading_set=None):
+    """Promote bold, large-font body-level paragraphs to heading style."""
+    body = root.find(ns('w', 'body')) if root.tag != ns('w', 'body') else root
+    if body is None:
+        body = root
+    count = 0
+    for p in body.iterchildren(ns('w', 'p')):
+        style = _get_para_style(p)
+        if _is_heading_style(style, heading_set):
+            continue
+        txt = get_text(p).strip()
+        if not txt or len(txt) > 80:
+            continue
+        runs = list(p.iter(ns('w', 'r')))
+        if not runs:
+            continue
+        all_bold = True
+        max_sz = 0
+        for r in runs:
+            rPr = r.find(ns('w', 'rPr'))
+            if rPr is None or rPr.find(ns('w', 'b')) is None:
+                all_bold = False
+                break
+            sz = rPr.find(ns('w', 'sz'))
+            if sz is not None:
+                try:
+                    max_sz = max(max_sz, int(sz.get(ns('w', 'val'), '0')))
+                except ValueError:
+                    pass
+        if not all_bold or max_sz < 24:
+            continue
+        pPr = p.find(ns('w', 'pPr'))
+        if pPr is None:
+            pPr = etree.SubElement(p, ns('w', 'pPr'))
+            p.insert(0, pPr)
+        ps = pPr.find(ns('w', 'pStyle'))
+        if ps is None:
+            ps = etree.SubElement(pPr, ns('w', 'pStyle'))
+        ps.set(ns('w', 'val'), heading_style)
+        count += 1
+    return count
+
+def fix_table_header_rows(root):
+    """Mark the first row of data tables as a header row (w:tblHeader)."""
+    MC = NSMAP['mc']
+    parent_map = {c: p for p in root.iter() for c in p}
+    def _in_fallback(el):
+        cur = parent_map.get(el)
+        while cur is not None:
+            if cur.tag == f'{{{MC}}}Fallback':
+                return True
+            cur = parent_map.get(cur)
+        return False
+
+    count = 0
+    for tbl in root.iter(ns('w', 'tbl')):
+        if _in_fallback(tbl):
+            continue
+        rows = list(tbl.iterchildren(ns('w', 'tr')))
+        if len(rows) < 2:
+            continue
+        cols = list(rows[0].iterchildren(ns('w', 'tc')))
+        if len(cols) < 1:
+            continue
+        first_row = rows[0]
+        trPr = first_row.find(ns('w', 'trPr'))
+        if trPr is not None and trPr.find(ns('w', 'tblHeader')) is not None:
+            continue
+        if trPr is None:
+            trPr = etree.SubElement(first_row, ns('w', 'trPr'))
+            first_row.insert(0, trPr)
+        etree.SubElement(trPr, ns('w', 'tblHeader'))
+        count += 1
+    return count
 
 def _resolve_image_path(docPr, root, extract_dir):
     """Resolve a docPr element to its image file path on disk."""
@@ -624,7 +718,6 @@ def prompt_docx_alt_text(unmatched_images, unmatched_tables, root, extract_dir, 
     # One Toplevel reused for every item — geometry sticks naturally.
     win = tk.Toplevel(tk_root)
     win.configure(bg=C['BG'])
-    theme.apply_icon(win)
     win_state.apply(win)
 
     content = tk.Frame(win, bg=C['BG'])
@@ -735,6 +828,7 @@ def prompt_docx_alt_text(unmatched_images, unmatched_tables, root, extract_dir, 
         tk_root.wait_variable(done_var)
 
         if state['cancelled']:
+            # User closed the X — don't process this item or any after it.
             break
 
         if kind == 'image':
@@ -918,13 +1012,13 @@ def fix_low_contrast_text(root, styles_root=None):
 
     return count
 
-def set_docx_title(extract_dir, doc_root, title=None):
+def set_docx_title(extract_dir, doc_root, title=None, heading_set=None):
     if not title:
         for p in doc_root.iter(ns('w','p')):
             ppr = p.find(ns('w','pPr'))
             if ppr is not None:
                 ps = ppr.find(ns('w','pStyle'))
-                if ps is not None and ps.get(ns('w','val'),'') in ('Heading1','Heading2','Title'):
+                if ps is not None and _is_heading_style(ps.get(ns('w','val'),''), heading_set):
                     t = get_text(p).strip()
                     if t: title = t; break
     if not title: print("  Title: none found"); return None
@@ -946,19 +1040,27 @@ def process_docx(input_path, output_path, title=None):
         root = tree.getroot()
         csi = set()
         sp = os.path.join(ed,'word','styles.xml')
+        styles_root = None
         if os.path.exists(sp):
-            csi = get_caption_style_ids(etree.parse(sp, etree.XMLParser(remove_blank_text=False)).getroot())
+            styles_root = etree.parse(sp, etree.XMLParser(remove_blank_text=False)).getroot()
+            csi = get_caption_style_ids(styles_root)
             print(f"  Caption styles: {sorted(csi)}")
+        hsm = get_heading_style_map(styles_root)
+        h1_style = hsm.get(1, 'Heading1')
+        h_set = _all_heading_style_ids(styles_root)
+        ht_conv = convert_heading_tables(root, heading_style=h1_style)
+        vh_conv = promote_visual_headings(root, heading_style=h1_style, heading_set=h_set)
+        if ht_conv or vh_conv:
+            print(f"  Headings: {ht_conv} table headers + {vh_conv} visual promoted (as {h1_style})")
         print(f"  Hyperlinks: {fix_hyperlink_tooltips(root)} tooltips set")
         ac, cc, unmatched_imgs, _set_alt, _container = fix_image_alt_text(root, csi)
         print(f"  Images: {cc} captions found, {ac} alt texts updated")
         tbl_auto, unmatched_tables = find_unmatched_tables(root, csi)
         if tbl_auto: print(f"  Tables: {tbl_auto} auto-captioned from nearby text")
         print(f"  Tables: {len(unmatched_tables)} without description")
-        hdr_auto = fix_table_headers(root)
-        if hdr_auto: print(f"  Tables: {hdr_auto} header rows auto-detected (bold first row)")
+        tbl_hdr = fix_table_header_rows(root)
+        if tbl_hdr: print(f"  Tables: {tbl_hdr} header row(s) marked")
         print(f"  Horiz lines: {fix_horizontal_lines(root)} replaced")
-        styles_root = etree.parse(sp, etree.XMLParser(remove_blank_text=False)).getroot() if os.path.exists(sp) else None
         cc_fix = fix_low_contrast_text(root, styles_root)
         if cc_fix: print(f"  Contrast: {cc_fix} text run(s) adjusted for WCAG AA")
         # Visual prompt for unmatched images and tables
@@ -968,13 +1070,589 @@ def process_docx(input_path, output_path, title=None):
                 unmatched_imgs, unmatched_tables, root, ed, _set_alt, _container)
             print(f"  Images: {img_set} alt texts set, {dec_set} marked decorative")
             if tbl_set: print(f"  Tables: {tbl_set} descriptions set")
-        set_docx_title(ed, root, title)
+        set_docx_title(ed, root, title, heading_set=h_set)
         tree.write(os.path.join(ed,'word','document.xml'), xml_declaration=True, encoding='UTF-8', standalone=True)
         if os.path.exists(output_path): os.remove(output_path)
         with zipfile.ZipFile(output_path, 'w', zipfile.ZIP_DEFLATED) as zo:
             for dp, _, fns in os.walk(ed):
                 for fn in fns:
                     fp = os.path.join(dp, fn); zo.write(fp, os.path.relpath(fp, ed))
+    print(f"  Saved: {output_path}")
+
+# ── PPTX fixes ─────────────────────────────────────────────
+
+_PPTX_P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+
+def _pptx_get_cnvpr(shape):
+    """Find cNvPr element on any PPTX shape (carries alt text)."""
+    el = shape._element
+    for child in el:
+        tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
+        if tag.startswith('nv') and tag.endswith('Pr'):
+            cnvpr = child.find(f'{{{_PPTX_P}}}cNvPr')
+            if cnvpr is not None:
+                return cnvpr
+    return None
+
+def _pptx_is_decorative(shape):
+    cnvpr = _pptx_get_cnvpr(shape)
+    if cnvpr is None:
+        return False
+    A = NSMAP['a']
+    extLst = cnvpr.find(f'{{{A}}}extLst')
+    if extLst is None:
+        return False
+    for ext in extLst:
+        if ext.get('uri') == _ADEC_URI:
+            for child in ext:
+                if child.get('val') == '1':
+                    return True
+    return False
+
+def _pptx_get_alt_text(shape):
+    cnvpr = _pptx_get_cnvpr(shape)
+    return cnvpr.get('descr', '') if cnvpr is not None else ''
+
+def _pptx_set_alt_text(shape, text):
+    cnvpr = _pptx_get_cnvpr(shape)
+    if cnvpr is not None:
+        cnvpr.set('descr', text)
+
+_ADEC_NS = 'http://schemas.microsoft.com/office/drawing/2017/decorative'
+_ADEC_URI = '{C183D7F6-B498-43B3-948B-1728B52AA6E4}'
+
+def _pptx_mark_decorative(shape):
+    cnvpr = _pptx_get_cnvpr(shape)
+    if cnvpr is None:
+        return
+    A = NSMAP['a']
+    cnvpr.set('descr', '')
+    cnvpr.set('title', '')
+    extLst = cnvpr.find(f'{{{A}}}extLst')
+    if extLst is None:
+        extLst = etree.SubElement(cnvpr, f'{{{A}}}extLst')
+    for ext in extLst:
+        if ext.get('uri') == _ADEC_URI:
+            dec = ext[0] if len(ext) else None
+            if dec is not None:
+                dec.set('val', '1')
+            return
+    ext = etree.SubElement(extLst, f'{{{A}}}ext')
+    ext.set('uri', _ADEC_URI)
+    dec = etree.SubElement(ext, f'{{{_ADEC_NS}}}decorative')
+    dec.set('val', '1')
+
+def _iter_pptx_shapes(shapes):
+    """Recursively yield shapes, descending into groups."""
+    for shape in shapes:
+        yield shape
+        if hasattr(shape, 'shapes'):
+            try:
+                yield from _iter_pptx_shapes(shape.shapes)
+            except Exception:
+                pass
+
+def _pptx_has_blip(shape):
+    """Check for a:blip in shape XML — catches picture fills and linked images."""
+    A = NSMAP['a']
+    return shape._element.find(f'.//{{{A}}}blip') is not None
+
+def _pptx_needs_alt_text(shape):
+    """True if shape is content that needs alt text (image, chart, media, group)."""
+    if hasattr(shape, 'has_table') and shape.has_table:
+        return False
+    try:
+        _ = shape.image
+        return True
+    except Exception:
+        pass
+    if hasattr(shape, 'has_chart') and shape.has_chart:
+        return True
+    try:
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+        if shape.shape_type in (MSO_SHAPE_TYPE.PICTURE, MSO_SHAPE_TYPE.GROUP,
+                                MSO_SHAPE_TYPE.MEDIA):
+            return True
+    except Exception:
+        pass
+    if _pptx_has_blip(shape):
+        return True
+    return False
+
+def _pptx_is_offslide(shape, sw, sh):
+    l, t, w, h = shape.left, shape.top, shape.width, shape.height
+    if l is None or t is None or w is None or h is None:
+        return False
+    return (l + w) <= 0 or (t + h) <= 0 or l >= sw or t >= sh
+
+def fix_pptx_offslide_decorative(prs):
+    """Mark shapes fully outside the slide area as decorative."""
+    sw, sh = prs.slide_width, prs.slide_height
+    count = 0
+    for slide in prs.slides:
+        for shape in _iter_pptx_shapes(slide.shapes):
+            if not _pptx_is_offslide(shape, sw, sh):
+                continue
+            if _pptx_get_cnvpr(shape) is None:
+                continue
+            _pptx_mark_decorative(shape)
+            count += 1
+    return count
+
+def fix_pptx_auto_decorative(prs):
+    """Auto-mark text-accessible and drawing-primitive shapes as decorative."""
+    try:
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+    except ImportError:
+        return 0
+    sw, sh = prs.slide_width, prs.slide_height
+    AUTO_DEC_TYPES = {
+        MSO_SHAPE_TYPE.AUTO_SHAPE,
+        MSO_SHAPE_TYPE.FREEFORM,
+        MSO_SHAPE_TYPE.TEXT_BOX,
+        MSO_SHAPE_TYPE.PLACEHOLDER,
+        MSO_SHAPE_TYPE.LINE,
+        MSO_SHAPE_TYPE.TABLE,
+        MSO_SHAPE_TYPE.EMBEDDED_OLE_OBJECT,
+        MSO_SHAPE_TYPE.LINKED_OLE_OBJECT,
+    }
+    count = 0
+    for slide in prs.slides:
+        for shape in slide.shapes:
+            if _pptx_is_offslide(shape, sw, sh):
+                continue
+            if _pptx_is_decorative(shape):
+                continue
+            if _pptx_get_alt_text(shape).strip():
+                continue
+            cnvpr = _pptx_get_cnvpr(shape)
+            if cnvpr is None:
+                continue
+            try:
+                st = shape.shape_type
+            except Exception:
+                continue
+            has_image = False
+            try:
+                _ = shape.image
+                has_image = True
+            except Exception:
+                pass
+            if not has_image:
+                has_image = _pptx_has_blip(shape)
+            if has_image:
+                continue
+            if st in AUTO_DEC_TYPES:
+                _pptx_mark_decorative(shape)
+                count += 1
+            elif st == MSO_SHAPE_TYPE.GROUP:
+                group_has_img = False
+                try:
+                    for child in _iter_pptx_shapes(shape.shapes):
+                        try:
+                            _ = child.image
+                            group_has_img = True
+                            break
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                if not group_has_img:
+                    _pptx_mark_decorative(shape)
+                    count += 1
+    return count
+
+def fix_pptx_hyperlinks(prs):
+    """Set tooltip on hyperlinks using display text."""
+    A = NSMAP['a']
+    count = 0
+    for slide in prs.slides:
+        for shape in _iter_pptx_shapes(slide.shapes):
+            if not shape.has_text_frame:
+                continue
+            for para in shape.text_frame.paragraphs:
+                for run in para.runs:
+                    rPr = run._r.find(f'{{{A}}}rPr')
+                    if rPr is None:
+                        continue
+                    hl = rPr.find(f'{{{A}}}hlinkClick')
+                    if hl is None:
+                        continue
+                    if hl.get('tooltip', '').strip():
+                        continue
+                    text = run.text.strip()
+                    if text:
+                        hl.set('tooltip', text)
+                        count += 1
+    return count
+
+def fix_pptx_table_headers(prs):
+    """Mark first row as header in tables."""
+    A = NSMAP['a']
+    count = 0
+    for slide in prs.slides:
+        for shape in _iter_pptx_shapes(slide.shapes):
+            if not (hasattr(shape, 'has_table') and shape.has_table):
+                continue
+            tbl = shape.table._tbl
+            tblPr = tbl.find(f'{{{A}}}tblPr')
+            if tblPr is not None and tblPr.get('firstRow') != '1':
+                tblPr.set('firstRow', '1')
+                count += 1
+    return count
+
+def _pptx_slide_bg(slide):
+    """Best-effort slide background RGB. Returns (255,255,255) if unknown."""
+    A = NSMAP['a']
+    bg = slide._element.find(f'.//{{{_PPTX_P}}}bg')
+    if bg is not None:
+        bgPr = bg.find(f'{{{_PPTX_P}}}bgPr')
+        if bgPr is not None:
+            sf = bgPr.find(f'{{{A}}}solidFill')
+            if sf is not None:
+                srgb = sf.find(f'{{{A}}}srgbClr')
+                if srgb is not None:
+                    rgb = _hex_to_rgb(srgb.get('val', 'FFFFFF'))
+                    if rgb:
+                        return rgb
+    return (255, 255, 255)
+
+def fix_pptx_contrast(prs):
+    """Fix low-contrast text in PPTX slides."""
+    A = NSMAP['a']
+    NORMAL, LARGE = 4.5, 3.0
+    count = 0
+    for slide in prs.slides:
+        bg = _pptx_slide_bg(slide)
+        for shape in _iter_pptx_shapes(slide.shapes):
+            if not shape.has_text_frame:
+                continue
+            local_bg = bg
+            sp_fill = shape._element.find(f'.//{{{A}}}spPr/{{{A}}}solidFill/{{{A}}}srgbClr')
+            if sp_fill is not None:
+                rgb = _hex_to_rgb(sp_fill.get('val', ''))
+                if rgb:
+                    local_bg = rgb
+            for para in shape.text_frame.paragraphs:
+                for run in para.runs:
+                    if not run.text.strip():
+                        continue
+                    rPr = run._r.find(f'{{{A}}}rPr')
+                    if rPr is None:
+                        continue
+                    sf = rPr.find(f'{{{A}}}solidFill')
+                    if sf is None:
+                        continue
+                    srgb = sf.find(f'{{{A}}}srgbClr')
+                    if srgb is None:
+                        continue
+                    fg = _hex_to_rgb(srgb.get('val', ''))
+                    if fg is None:
+                        continue
+                    sz_raw = rPr.get('sz')
+                    sz = None
+                    if sz_raw:
+                        try:
+                            sz = int(sz_raw)
+                        except ValueError:
+                            pass
+                    is_bold = rPr.get('b') == '1'
+                    large = (sz is not None and sz >= 1800) or (is_bold and sz is not None and sz >= 1400)
+                    target = LARGE if large else NORMAL
+                    if _contrast_ratio(_relative_luminance(*fg), _relative_luminance(*local_bg)) >= target:
+                        continue
+                    new = _adjust_color_for_contrast(fg, local_bg, target)
+                    srgb.set('val', _rgb_to_hex(*new))
+                    count += 1
+    return count
+
+def check_pptx_slide_titles(prs):
+    """Returns list of 0-based slide indices missing titles."""
+    missing = []
+    for i, slide in enumerate(prs.slides):
+        t = slide.shapes.title
+        if t is None or not t.text.strip():
+            missing.append(i)
+    return missing
+
+def set_pptx_title(prs, title=None):
+    """Set document title from first slide title or provided title."""
+    if not title:
+        for slide in prs.slides:
+            t = slide.shapes.title
+            if t is not None and t.text.strip():
+                title = t.text.strip()
+                break
+    if not title:
+        return None
+    prs.core_properties.title = title
+    return title
+
+def find_pptx_images_needing_alt(prs):
+    """Returns [(slide_idx, shape, image_bytes_or_None)]."""
+    sw, sh = prs.slide_width, prs.slide_height
+    unmatched = []
+    for si, slide in enumerate(prs.slides):
+        for shape in slide.shapes:
+            try:
+                if _pptx_is_offslide(shape, sw, sh):
+                    continue
+                if _pptx_is_decorative(shape):
+                    continue
+                if not _pptx_needs_alt_text(shape):
+                    continue
+                if _pptx_get_alt_text(shape).strip():
+                    continue
+            except Exception:
+                continue
+            img_bytes = None
+            try:
+                img_bytes = shape.image.blob
+            except Exception:
+                pass
+            if img_bytes is None:
+                try:
+                    from pptx.enum.shapes import MSO_SHAPE_TYPE
+                    if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                        for child in shape.shapes:
+                            try:
+                                img_bytes = child.image.blob
+                                break
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            unmatched.append((si, shape, img_bytes))
+    return unmatched
+
+def prompt_pptx_alt_text(unmatched):
+    """Prompt user for alt text on PPTX images. Returns (set_count, dec_count)."""
+    if not unmatched:
+        return 0, 0
+    import tkinter as tk
+    import gui_theme as theme
+    try:
+        from PIL import Image, ImageTk
+        import io
+        has_pil = True
+    except ImportError:
+        has_pil = False
+
+    if tk._default_root:
+        tk_root = tk._default_root
+        owns_root = False
+    else:
+        tk_root = tk.Tk()
+        tk_root.withdraw()
+        owns_root = True
+
+    scale = theme.get_scale()
+    C = theme.COLORS
+    win_state = theme.WindowState(
+        'pptx_alt_text',
+        min_w=max(560, int(560 * scale)),
+        min_h=max(520, int(520 * scale)),
+        default_w=max(640, int(640 * scale)),
+        default_h=max(620, int(620 * scale)),
+    )
+    win = tk.Toplevel(tk_root)
+    win.configure(bg=C['BG'])
+    win_state.apply(win)
+    content = tk.Frame(win, bg=C['BG'])
+    content.pack(fill='both', expand=True)
+    done_var = tk.IntVar(master=win)
+    state = {'alt': None, 'decorative': False, 'cancelled': False, 'entry': None}
+
+    def _finish_ok():
+        e = state.get('entry')
+        if e:
+            state['alt'] = e.get().strip()
+        done_var.set(1)
+
+    def _finish_dec():
+        state['decorative'] = True
+        done_var.set(1)
+
+    def _cancel():
+        state['cancelled'] = True
+        state['decorative'] = True
+        done_var.set(1)
+    win.protocol('WM_DELETE_WINDOW', _cancel)
+
+    def _build(idx, si, shape, img_bytes):
+        for c in content.winfo_children():
+            c.destroy()
+        state.update(alt=None, decorative=False, entry=None)
+        win.title(f'Image {idx+1}/{len(unmatched)} — Slide {si+1} Alt Text')
+        hf = tk.Frame(content, bg=C['BG'])
+        hf.pack(fill='x', padx=16, pady=(12, 4))
+        tk.Label(hf, text=f'Image {idx+1} of {len(unmatched)} (Slide {si+1})',
+                 font=theme.scaled_font(13, weight='bold', scale=scale),
+                 fg=C['ACC'], bg=C['BG']).pack(side='left')
+        cf = tk.Frame(content, bg=C['BG2'], bd=1, relief='solid')
+        cf.pack(fill='both', expand=True, padx=16, pady=8)
+        if img_bytes and has_pil:
+            try:
+                img = Image.open(io.BytesIO(img_bytes))
+                img.thumbnail((400, 400), Image.LANCZOS)
+                tk_img = ImageTk.PhotoImage(img)
+                lbl = tk.Label(cf, image=tk_img, bg=C['BG2'])
+                lbl.image = tk_img
+                lbl.pack(padx=8, pady=8)
+            except Exception:
+                tk.Label(cf, text=f'[{shape.name}]',
+                         font=theme.scaled_font(10, family='Consolas', scale=scale),
+                         fg=C['DIM'], bg=C['BG2']).pack(padx=8, pady=20)
+        else:
+            tk.Label(cf, text=f'[{shape.name}]',
+                     font=theme.scaled_font(10, family='Consolas', scale=scale),
+                     fg=C['DIM'], bg=C['BG2']).pack(padx=8, pady=20)
+        ef = tk.Frame(content, bg=C['BG'])
+        ef.pack(fill='x', padx=16, pady=(0, 4))
+        tk.Label(ef, text='Alt text / description:',
+                 font=theme.scaled_font(10, scale=scale),
+                 fg=C['FG'], bg=C['BG']).pack(anchor='w')
+        alt_entry = tk.Entry(ef, font=theme.scaled_font(10, scale=scale),
+                             bg=C['BG2'], fg=C['FG'], insertbackground=C['FG'],
+                             relief='flat', highlightthickness=1,
+                             highlightcolor=C['ACC'], highlightbackground=C['BDR'])
+        alt_entry.pack(fill='x', ipady=4, pady=(2, 0))
+        alt_entry.focus_set()
+        alt_entry.bind('<Return>', lambda e: _finish_ok())
+        state['entry'] = alt_entry
+        bf = tk.Frame(content, bg=C['BG'])
+        bf.pack(fill='x', padx=16, pady=(8, 14))
+        tk.Button(bf, text='Set Alt Text',
+                  font=theme.scaled_font(10, weight='bold', scale=scale),
+                  bg=C['GRN'], fg=C['BG'], relief='flat', padx=16, pady=4,
+                  cursor='hand2', command=_finish_ok).pack(side='left')
+        tk.Button(bf, text='Mark Decorative',
+                  font=theme.scaled_font(9, scale=scale),
+                  bg=C['BG2'], fg=C['DIM'], relief='flat', padx=12, pady=4,
+                  cursor='hand2', command=_finish_dec).pack(side='left', padx=(8, 0))
+
+    set_count = dec_count = 0
+    for idx, (si, shape, img_bytes) in enumerate(unmatched):
+        if state['cancelled']:
+            break
+        try:
+            _build(idx, si, shape, img_bytes)
+        except Exception:
+            continue
+        done_var.set(0)
+        tk_root.wait_variable(done_var)
+        if state['cancelled']:
+            break
+        try:
+            if state['decorative'] or not state['alt']:
+                _pptx_mark_decorative(shape)
+                dec_count += 1
+            else:
+                _pptx_set_alt_text(shape, state['alt'])
+                set_count += 1
+        except Exception:
+            pass
+
+    win_state.save()
+    try:
+        win.destroy()
+    except tk.TclError:
+        pass
+    if owns_root:
+        tk_root.destroy()
+    return set_count, dec_count
+
+def _pptx_copy_and_patch(input_path, output_path, prs):
+    """Save PPTX, falling back to a zip-copy approach for corrupt files.
+
+    Normal prs.save() reads every zip entry including corrupt media.
+    The fallback copies good entries verbatim and overlays modified XML.
+    """
+    try:
+        prs.save(output_path)
+        return
+    except Exception as e:
+        print(f"  Normal save failed ({e}), using fallback...")
+    modified = {}
+    for part in prs.part.package.iter_parts():
+        try:
+            name = part.partname.lstrip('/')
+            modified[name] = part.blob
+        except Exception:
+            pass
+    with zipfile.ZipFile(input_path, 'r') as zin:
+        with zipfile.ZipFile(output_path, 'w', zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename in modified:
+                    zout.writestr(item, modified.pop(item.filename))
+                else:
+                    try:
+                        zout.writestr(item, zin.read(item.filename))
+                    except Exception:
+                        pass
+            for name, blob in modified.items():
+                zout.writestr(name, blob)
+
+def _open_pptx(input_path):
+    """Open PPTX, bypassing CRC checks for corrupt embedded media."""
+    from pptx import Presentation
+    try:
+        return Presentation(input_path)
+    except zipfile.BadZipFile:
+        pass
+    _orig = zipfile.ZipExtFile._update_crc
+    zipfile.ZipExtFile._update_crc = lambda self, data: None
+    try:
+        prs = Presentation(input_path)
+    finally:
+        zipfile.ZipExtFile._update_crc = _orig
+    print("  Warning: file has corrupt media — CRC check bypassed")
+    return prs
+
+def process_pptx(input_path, output_path, title=None):
+    """Process a PPTX file for ADA/WCAG compliance."""
+    try:
+        from pptx import Presentation
+    except ImportError:
+        print("  ERROR: python-pptx required. Install: pip install python-pptx")
+        raise
+
+    print(f"  Opening: {input_path}")
+    prs = _open_pptx(input_path)
+    print(f"  Slides: {len(prs.slides)}")
+    osd = fix_pptx_offslide_decorative(prs)
+    if osd:
+        print(f"  Off-slide: {osd} shape(s) marked decorative")
+    ad = fix_pptx_auto_decorative(prs)
+    if ad:
+        print(f"  Auto-decorative: {ad} text/drawing shape(s) marked decorative")
+    hl = fix_pptx_hyperlinks(prs)
+    print(f"  Hyperlinks: {hl} tooltips set")
+    th = fix_pptx_table_headers(prs)
+    if th:
+        print(f"  Tables: {th} header row(s) marked")
+    cc = fix_pptx_contrast(prs)
+    if cc:
+        print(f"  Contrast: {cc} text color(s) adjusted for WCAG AA")
+    missing = check_pptx_slide_titles(prs)
+    if missing:
+        nums = ', '.join(str(i + 1) for i in missing[:10])
+        if len(missing) > 10:
+            nums += f'... ({len(missing)} total)'
+        print(f"  Slide titles: {len(missing)} missing — slides {nums}")
+    unmatched = find_pptx_images_needing_alt(prs)
+    if unmatched:
+        print(f"  Prompting for {len(unmatched)} image(s) without alt text...")
+        s, d = prompt_pptx_alt_text(unmatched)
+        print(f"  Images: {s} alt texts set, {d} marked decorative")
+    else:
+        print("  Images: all have alt text")
+    t = set_pptx_title(prs, title)
+    if t:
+        print(f'  Title: "{t}"')
+    else:
+        print("  Title: none found")
+    _pptx_copy_and_patch(input_path, output_path, prs)
     print(f"  Saved: {output_path}")
 
 # ── PDF fixes ───────────────────────────────────────────────
@@ -991,7 +1669,7 @@ def fix_pdf_prepare(input_path, title=None, lang=None):
     sp, so = sat.strip_structure(pdf)
     print(f"  Stripped {so} marked content ops from {sp} pages")
 
-    meta = sat.apply_metadata_fixes(pdf, title=title, lang=lang, filename=input_path)
+    meta = sat.apply_metadata_fixes(pdf, title=title, lang=lang)
     print(f"  Metadata: lang={meta['lang']}, title=\"{meta['title'] or '(none)'}\"")
 
     print("  Checking text contrast...")
@@ -1061,8 +1739,8 @@ def fix_pdf(input_path, output_path, title=None, lang=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Fix accessibility issues in .docx and .pdf files.')
-    parser.add_argument('input', help='Input .docx or .pdf file')
+        description='Fix accessibility issues in .docx, .pptx, and .pdf files.')
+    parser.add_argument('input', help='Input .docx, .pptx, or .pdf file')
     parser.add_argument('output', help='Output file path')
     parser.add_argument('--title', help='Document title')
     parser.add_argument('--lang', help='PDF language tag (default: auto or en)')
@@ -1071,6 +1749,7 @@ def main():
     ext = os.path.splitext(args.input)[1].lower()
     if ext == '.pdf': print(f"Fixing PDF: {args.input}"); fix_pdf(args.input, args.output, args.title, args.lang)
     elif ext == '.docx': print(f"Processing DOCX: {args.input}"); process_docx(args.input, args.output, args.title)
+    elif ext == '.pptx': print(f"Processing PPTX: {args.input}"); process_pptx(args.input, args.output, args.title)
     else: print(f"Error: unsupported '{ext}'"); sys.exit(1)
     print("\nDone!")
 
