@@ -2,3 +2,4 @@ lxml
 pikepdf
 PyMuPDF
 Pillow
+python-pptx

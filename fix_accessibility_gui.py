@@ -13,8 +13,6 @@ TEXT_SIZES = [
     ('Large', 1.25),
     ('Extra Large', 1.5),
     ('Huge', 1.85),
-    ('Massive', 2.5),
-    ('Ultra', 3.5),
 ]
 
 class LogRedirector:
@@ -54,6 +52,7 @@ class App:
     def _on_close(self):
         self._win_state.save()
         self.root.destroy()
+        os._exit(0)
 
     def _load_scale(self):
         self.scale = theme.get_scale()
@@ -88,7 +87,7 @@ class App:
         size_box.pack(side='right', padx=(0, 6))
         size_box.bind('<<ComboboxSelected>>', self._on_size_changed)
 
-        tk.Label(h, text='Fix .docx and .pdf files for ADA/WCAG compliance',
+        tk.Label(h, text='Fix .docx, .pptx, and .pdf files for ADA/WCAG compliance',
                  font=self.FS, fg=C['DIM'], bg=C['BG']).pack(anchor='w', pady=(2, 0))
         tk.Frame(self.root, bg=C['BDR'], height=1).pack(fill='x', padx=20, pady=(12, 12))
         self._row('Input File', self.input_path, self._browse)
@@ -99,7 +98,12 @@ class App:
                                  font=self._f(11, weight='bold'),
                                  bg=C['ACC'], fg=C['BG'], relief='flat',
                                  cursor='hand2', padx=20, pady=6, command=self._run)
-        self.run_btn.pack(anchor='w')
+        self.run_btn.pack(side='left')
+        self.batch_btn = tk.Button(bf, text='  Batch Folder  ',
+                                   font=self._f(11, weight='bold'),
+                                   bg=C['GRN'], fg=C['BG'], relief='flat',
+                                   cursor='hand2', padx=20, pady=6, command=self._batch)
+        self.batch_btn.pack(side='left', padx=(12, 0))
         self.status = tk.StringVar(value='Ready')
         self.status_lbl = tk.Label(bf, textvariable=self.status, font=self.FS,
                                    fg=C['DIM'], bg=C['BG'])
@@ -139,27 +143,20 @@ class App:
             if isinstance(w, tk.Toplevel):
                 continue
             w.destroy()
-        new_w = int(680 * max(1.0, self.scale))
-        new_h = int(600 * max(1.0, self.scale))
         self._win_state = theme.WindowState(
             'main',
             min_w=int(600 * max(1.0, self.scale)),
             min_h=int(520 * max(1.0, self.scale)),
-            default_w=new_w,
-            default_h=new_h,
+            default_w=int(680 * max(1.0, self.scale)),
+            default_h=int(600 * max(1.0, self.scale)),
         )
-        prefs = theme.load_prefs()
-        windows = prefs.get('windows')
-        if isinstance(windows, dict):
-            windows.pop('main', None)
-            theme.save_prefs(prefs)
         self._win_state.apply(self.root)
         self._build()
 
     def _row(self, label, var, cmd):
         f = tk.Frame(self.root, bg=C['BG']); f.pack(fill='x', padx=20, pady=(8, 0))
         tk.Label(f, text=label, font=self.FS, fg=C['DIM'], bg=C['BG'],
-                 anchor='w').pack(side='left', padx=(0, 8))
+                 width=12, anchor='w').pack(side='left')
         tk.Entry(f, textvariable=var, font=self.F, bg=C['BG2'], fg=C['FG'],
                  insertbackground=C['FG'], relief='flat', highlightthickness=1,
                  highlightcolor=C['ACC'], highlightbackground=C['BDR']
@@ -171,7 +168,7 @@ class App:
     def _entry_row(self, label, var):
         f = tk.Frame(self.root, bg=C['BG']); f.pack(fill='x', padx=20, pady=(8, 0))
         tk.Label(f, text=label, font=self.FS, fg=C['DIM'], bg=C['BG'],
-                 anchor='w').pack(side='left', padx=(0, 8))
+                 width=12, anchor='w').pack(side='left')
         tk.Entry(f, textvariable=var, font=self.F, bg=C['BG2'], fg=C['FG'],
                  insertbackground=C['FG'], relief='flat', highlightthickness=1,
                  highlightcolor=C['ACC'], highlightbackground=C['BDR']
@@ -179,7 +176,7 @@ class App:
 
     def _browse(self):
         p = filedialog.askopenfilename(title='Select input file',
-                                       filetypes=[('Supported', '*.docx *.pdf'), ('All', '*.*')])
+                                       filetypes=[('Supported', '*.docx *.pptx *.pdf'), ('All', '*.*')])
         if p:
             self.input_path.set(p); pp = Path(p)
             self.output_path.set(str(pp.parent / f'{pp.stem}_accessible{pp.suffix}'))
@@ -199,8 +196,8 @@ class App:
         if os.path.exists(op) and not messagebox.askyesno('Overwrite?', f'Overwrite {os.path.basename(op)}?'):
             return
         ext = os.path.splitext(ip)[1].lower()
-        if ext not in ('.docx', '.pdf'):
-            messagebox.showerror('Unsupported', 'Use .docx or .pdf'); return
+        if ext not in ('.docx', '.pptx', '.pdf'):
+            messagebox.showerror('Unsupported', 'Use .docx, .pptx, or .pdf'); return
         self.log.configure(state='normal'); self.log.delete('1.0', tk.END); self.log.configure(state='disabled')
         self.running = True; self.run_btn.configure(state='disabled', bg=C['BDR'])
         self.status.set('Processing...'); self.status_lbl.configure(fg=C['ACC'])
@@ -208,9 +205,10 @@ class App:
         if ext == '.pdf':
             self._run_pdf(ip, op, t)
         else:
-            # DOCX: main thread — alt-text dialog uses wait_variable() for blocking
+            # DOCX/PPTX: main thread — alt-text dialog uses wait_variable() for blocking
+            proc = fixer.process_pptx if ext == '.pptx' else fixer.process_docx
             try:
-                fixer.process_docx(ip, op, t)
+                proc(ip, op, t)
                 print('\nDone!')
                 self._ok(op)
             except Exception as e:
@@ -251,12 +249,111 @@ class App:
     def _finish_ok(self, op):
         sys.stdout = self._old_stdout; self.running = False
         self.run_btn.configure(state='normal', bg=C['ACC'])
+        self.batch_btn.configure(state='normal', bg=C['GRN'])
         self._ok(op)
 
     def _finish_err(self, m):
         sys.stdout = self._old_stdout; self.running = False
         self.run_btn.configure(state='normal', bg=C['ACC'])
+        self.batch_btn.configure(state='normal', bg=C['GRN'])
         self._err(m)
+
+    def _batch(self):
+        if self.running:
+            return
+        folder = filedialog.askdirectory(title='Select folder with .docx/.pptx files')
+        if not folder:
+            return
+        all_files = sorted(
+            f for f in os.listdir(folder)
+            if f.lower().endswith(('.docx', '.pptx')) and not f.startswith('~')
+               and '_accessible' not in f.lower()
+        )
+        files = []
+        skipped = []
+        for f in all_files:
+            stem, ext = os.path.splitext(f)
+            if os.path.exists(os.path.join(folder, f'{stem}_accessible{ext}')):
+                skipped.append(f)
+            else:
+                files.append(f)
+        if not files and not skipped:
+            messagebox.showinfo('Batch', 'No .docx or .pptx files found in that folder.')
+            return
+        if not files:
+            messagebox.showinfo('Batch', f'All {len(skipped)} file(s) already have _accessible versions.')
+            return
+        skip_msg = f'\n\nSkipping {len(skipped)} already processed.' if skipped else ''
+        if not messagebox.askyesno('Batch', f'Process {len(files)} file(s)?{skip_msg}\n\n'
+                                   + '\n'.join(files[:15]
+                                   + (['...'] if len(files) > 15 else []))):
+            return
+        self.log.configure(state='normal')
+        self.log.delete('1.0', tk.END)
+        self.log.configure(state='disabled')
+        self.running = True
+        self.run_btn.configure(state='disabled', bg=C['BDR'])
+        self.batch_btn.configure(state='disabled', bg=C['BDR'])
+        self.status.set(f'Batch: 0/{len(files)}')
+        self.status_lbl.configure(fg=C['ACC'])
+        self._old_stdout = sys.stdout
+        sys.stdout = LogRedirector(self.log)
+        self._batch_files = files
+        self._batch_folder = folder
+        self._batch_idx = 0
+        self._batch_ok = 0
+        self._batch_fail = 0
+        self._batch_next()
+
+    def _batch_next(self):
+        if self._batch_idx >= len(self._batch_files):
+            self._batch_done()
+            return
+        fname = self._batch_files[self._batch_idx]
+        ip = os.path.join(self._batch_folder, fname)
+        stem, ext = os.path.splitext(fname)
+        op = os.path.join(self._batch_folder, f'{stem}_accessible{ext}')
+        title = stem.replace('_', ' ').replace('-', ' ')
+        n = self._batch_idx + 1
+        total = len(self._batch_files)
+        self.status.set(f'Batch: {n}/{total} — {fname}')
+        print(f'\n{"="*60}')
+        print(f'[{n}/{total}] {fname}')
+        print(f'{"="*60}')
+        proc = fixer.process_pptx if ext.lower() == '.pptx' else fixer.process_docx
+        try:
+            proc(ip, op, title)
+            print(f'  OK: {op}')
+            self._batch_ok += 1
+        except Exception as e:
+            import traceback
+            print(f'\n  ERROR: {e}')
+            traceback.print_exc()
+            self._batch_fail += 1
+        self._batch_idx += 1
+        self.root.after(50, self._batch_next)
+
+    def _batch_done(self):
+        sys.stdout = self._old_stdout
+        self.running = False
+        self.run_btn.configure(state='normal', bg=C['ACC'])
+        self.batch_btn.configure(state='normal', bg=C['GRN'])
+        ok, fail = self._batch_ok, self._batch_fail
+        total = ok + fail
+        self.status.set(f'Batch complete: {ok}/{total} succeeded')
+        self.status_lbl.configure(fg=C['GRN'] if fail == 0 else C['YEL'])
+        msg = f'Batch complete!\n\n{ok} succeeded'
+        if fail:
+            msg += f', {fail} failed (see log)'
+        if messagebox.askyesno('Batch', msg + '\n\nOpen folder?'):
+            import platform, subprocess
+            d = self._batch_folder
+            if platform.system() == 'Windows':
+                os.startfile(d)
+            elif platform.system() == 'Darwin':
+                subprocess.run(['open', d])
+            else:
+                subprocess.run(['xdg-open', d])
 
     def _show_help(self):
         w = tk.Toplevel(self.root); w.title('Help — ADA Accessibility Fixer')
@@ -286,7 +383,7 @@ class App:
         def d(s): t.insert(tk.END, s + '\n', 'dim')
 
         h('ADA Accessibility Fixer')
-        p('Fixes .docx and .pdf files for ADA/WCAG 2.1 AA compliance,')
+        p('Fixes .docx, .pptx, and .pdf files for ADA/WCAG 2.1 AA compliance,')
         p('targeting Instructure Ally (Canvas LMS) and PAC validation.')
 
         h2('How It Works')
@@ -297,6 +394,14 @@ class App:
         p('  4. Horizontal line replacement (VML -> borders)')
         p('  5. Low-contrast text color adjustment (WCAG 4.5:1)')
         p('  6. Document title from first heading')
+        p('')
+        p('PPTX: Automatic fixes applied in order:')
+        p('  1. Hyperlink tooltips (run text -> tooltip)')
+        p('  2. Table first-row header marking')
+        p('  3. Low-contrast text color adjustment (WCAG AA)')
+        p('  4. Missing slide title detection')
+        p('  5. Image/chart alt text prompting')
+        p('  6. Document title from first slide title')
         p('')
         p('PDF: Strip-and-rebuild approach:')
         p('  1. Strips existing structure tags')
@@ -429,7 +534,6 @@ def main():
     try:
         from ctypes import windll; windll.shcore.SetProcessDpiAwareness(1)
     except Exception: pass
-    theme.apply_icon(root)
     App(root); root.mainloop()
 
 
