@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import sys, os, re, zipfile, tempfile, argparse
+import sys, os, re, zipfile, tempfile, argparse, colorsys, contextlib, math
 from lxml import etree
 import pikepdf
 
@@ -45,7 +45,7 @@ def _hex_to_rgb(h):
     except ValueError: return None
 
 def _rgb_to_hex(r, g, b):
-    return f'{int(r):02X}{int(g):02X}{int(b):02X}'
+    return ''.join(f'{max(0, min(255, round(c))):02X}' for c in (r, g, b))
 
 def _adjust_color_for_contrast(fg_rgb, bg_rgb, target_ratio):
     """Darken or lighten fg_rgb to meet target_ratio against bg_rgb.
@@ -84,7 +84,11 @@ def _adjust_color_for_contrast(fg_rgb, bg_rgb, target_ratio):
                 hi = mid  # need more darkening
             else:
                 hi = mid
-    return best
+    if best is fg_rgb:
+        return fg_rgb
+    # Whole channels rounded away from the background keep the ratio at or above target
+    away = math.floor if _relative_luminance(*best) < bg_lum else math.ceil
+    return tuple(away(c) for c in best)
 
 def get_para_text(p, exclude_nested_txbx=False):
     parts, in_instr = [], [False]
@@ -265,6 +269,18 @@ def fix_hyperlink_tooltips(root):
         if t: h.set(ns('w','tooltip'), t); n += 1
     return n
 
+_PPR_AFTER_PBDR = {ns('w', t) for t in (
+    'shd', 'tabs', 'suppressAutoHyphens', 'kinsoku', 'wordWrap', 'overflowPunct', 'topLinePunct', 'autoSpaceDE',
+    'autoSpaceDN', 'bidi', 'adjustRightInd', 'snapToGrid', 'spacing', 'ind', 'contextualSpacing', 'mirrorIndents',
+    'suppressOverlap', 'jc', 'textDirection', 'textAlignment', 'textboxTightWrap', 'outlineLvl', 'divId', 'cnfStyle',
+    'rPr', 'sectPr', 'pPrChange')}
+
+def _insert_before_any(parent, child, later_tags):
+    """Insert child ahead of parent's first child whose tag is in later_tags, else append: keeps schema order."""
+    later = next((c for c in parent if c.tag in later_tags), None)
+    if later is None: parent.append(child)
+    else: later.addprevious(child)
+
 def fix_horizontal_lines(root):
     runs = []
     for pict in root.iter(ns('w','pict')):
@@ -283,7 +299,8 @@ def fix_horizontal_lines(root):
         if ppr is None: ppr = etree.SubElement(para, ns('w','pPr')); para.remove(ppr); para.insert(0, ppr)
         ex = ppr.find(ns('w','pBdr'))
         if ex is not None: ppr.remove(ex)
-        pBdr = etree.SubElement(ppr, ns('w','pBdr'))
+        pBdr = etree.Element(ns('w','pBdr'))
+        _insert_before_any(ppr, pBdr, _PPR_AFTER_PBDR)
         b = etree.SubElement(pBdr, ns('w','bottom'))
         b.set(ns('w','val'),'single'); b.set(ns('w','sz'),'6'); b.set(ns('w','space'),'1'); b.set(ns('w','color'), color)
         n += 1
@@ -615,6 +632,15 @@ def promote_visual_headings(root, heading_style='Heading1', heading_set=None):
         count += 1
     return count
 
+_TRPR_AFTER_TBLHEADER = {ns('w', t) for t in ('ins', 'del', 'trPrChange')}
+
+def _is_data_table(first_row):
+    """First row reads as column labels: some text, and every non-empty cell has a letter. Arithmetic and
+    bit-pattern layout grids, whose first row is numbers, fail."""
+    labels = [get_para_text(tc).strip() for tc in first_row.iterchildren(ns('w', 'tc'))]
+    filled = [t for t in labels if t]
+    return bool(filled) and all(any(ch.isalpha() for ch in t) for t in filled)
+
 def fix_table_header_rows(root):
     """Mark the first row of data tables as a header row (w:tblHeader)."""
     MC = NSMAP['mc']
@@ -634,17 +660,17 @@ def fix_table_header_rows(root):
         rows = list(tbl.iterchildren(ns('w', 'tr')))
         if len(rows) < 2:
             continue
-        cols = list(rows[0].iterchildren(ns('w', 'tc')))
-        if len(cols) < 1:
-            continue
         first_row = rows[0]
+        if not _is_data_table(first_row):
+            continue
         trPr = first_row.find(ns('w', 'trPr'))
         if trPr is not None and trPr.find(ns('w', 'tblHeader')) is not None:
             continue
         if trPr is None:
-            trPr = etree.SubElement(first_row, ns('w', 'trPr'))
-            first_row.insert(0, trPr)
-        etree.SubElement(trPr, ns('w', 'tblHeader'))
+            trPr = etree.Element(ns('w', 'trPr'))
+            ex = first_row.find(ns('w', 'tblPrEx'))
+            first_row.insert(0 if ex is None else first_row.index(ex) + 1, trPr)
+        _insert_before_any(trPr, etree.Element(ns('w', 'tblHeader')), _TRPR_AFTER_TBLHEADER)
         count += 1
     return count
 
@@ -930,15 +956,15 @@ def fix_low_contrast_text(root, styles_root=None):
             if c is not None:
                 fg_hex = c.get(ns('w', 'val'), '')
 
-        # Fall back to style color
-        if not fg_hex or fg_hex.lower() in ('auto', '000000'):
+        # Fall back to style color only when the run sets none (explicit black or auto overrides the style)
+        if fg_hex is None:
             if rpr is not None:
                 rs = rpr.find(ns('w', 'rStyle'))
                 if rs is not None:
                     sp = style_props.get(rs.get(ns('w', 'val'), ''), {})
                     if 'color' in sp: fg_hex = sp['color']
             # Also check paragraph style
-            if not fg_hex or fg_hex.lower() in ('auto', '000000'):
+            if fg_hex is None:
                 para = run.getparent()
                 if para is not None:
                     pstyle = _get_para_style(para)
@@ -1035,7 +1061,7 @@ def set_docx_title(extract_dir, doc_root, title=None, heading_set=None):
 def process_docx(input_path, output_path, title=None):
     with tempfile.TemporaryDirectory() as tmpdir:
         ed = os.path.join(tmpdir, 'extracted')
-        with zipfile.ZipFile(input_path, 'r') as z: z.extractall(ed)
+        with zipfile.ZipFile(input_path, 'r') as z: z.extractall(ed); entries = z.infolist()
         tree = etree.parse(os.path.join(ed,'word','document.xml'), etree.XMLParser(remove_blank_text=False))
         root = tree.getroot()
         csi = set()
@@ -1073,11 +1099,18 @@ def process_docx(input_path, output_path, title=None):
         set_docx_title(ed, root, title, heading_set=h_set)
         tree.write(os.path.join(ed,'word','document.xml'), xml_declaration=True, encoding='UTF-8', standalone=True)
         if os.path.exists(output_path): os.remove(output_path)
-        with zipfile.ZipFile(output_path, 'w', zipfile.ZIP_DEFLATED) as zo:
-            for dp, _, fns in os.walk(ed):
-                for fn in fns:
-                    fp = os.path.join(dp, fn); zo.write(fp, os.path.relpath(fp, ed))
+        _rezip(entries, ed, output_path)
     print(f"  Saved: {output_path}")
+
+def _rezip(entries, extract_dir, output_path):
+    """Zip extract_dir in the original entry order, reusing each entry's ZipInfo (name, date, compression)."""
+    with zipfile.ZipFile(output_path, 'w', zipfile.ZIP_DEFLATED) as zo:
+        for item in entries:
+            if item.is_dir():
+                zo.writestr(item, b'')
+                continue
+            with open(os.path.join(extract_dir, item.filename), 'rb') as f:
+                zo.writestr(item, f.read())
 
 # ── PPTX fixes ─────────────────────────────────────────────
 
@@ -1200,21 +1233,20 @@ def fix_pptx_offslide_decorative(prs):
     return count
 
 def fix_pptx_auto_decorative(prs):
-    """Auto-mark text-accessible and drawing-primitive shapes as decorative."""
+    """Auto-mark text-free drawing primitives (lines, connectors, plain shapes) as decorative. Tables, groups,
+    OLE objects, placeholders, text and click-action shapes stay readable or go to the alt-text prompt."""
     try:
         from pptx.enum.shapes import MSO_SHAPE_TYPE
     except ImportError:
         return 0
+    A = NSMAP['a']
     sw, sh = prs.slide_width, prs.slide_height
     AUTO_DEC_TYPES = {
         MSO_SHAPE_TYPE.AUTO_SHAPE,
         MSO_SHAPE_TYPE.FREEFORM,
         MSO_SHAPE_TYPE.TEXT_BOX,
-        MSO_SHAPE_TYPE.PLACEHOLDER,
+        MSO_SHAPE_TYPE.CALLOUT,
         MSO_SHAPE_TYPE.LINE,
-        MSO_SHAPE_TYPE.TABLE,
-        MSO_SHAPE_TYPE.EMBEDDED_OLE_OBJECT,
-        MSO_SHAPE_TYPE.LINKED_OLE_OBJECT,
     }
     count = 0
     for slide in prs.slides:
@@ -1226,40 +1258,18 @@ def fix_pptx_auto_decorative(prs):
             if _pptx_get_alt_text(shape).strip():
                 continue
             cnvpr = _pptx_get_cnvpr(shape)
-            if cnvpr is None:
+            if cnvpr is None or cnvpr.find(f'{{{A}}}hlinkClick') is not None:
                 continue
             try:
                 st = shape.shape_type
             except Exception:
                 continue
-            has_image = False
-            try:
-                _ = shape.image
-                has_image = True
-            except Exception:
-                pass
-            if not has_image:
-                has_image = _pptx_has_blip(shape)
-            if has_image:
+            if st not in AUTO_DEC_TYPES or _pptx_has_blip(shape):
                 continue
-            if st in AUTO_DEC_TYPES:
-                _pptx_mark_decorative(shape)
-                count += 1
-            elif st == MSO_SHAPE_TYPE.GROUP:
-                group_has_img = False
-                try:
-                    for child in _iter_pptx_shapes(shape.shapes):
-                        try:
-                            _ = child.image
-                            group_has_img = True
-                            break
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-                if not group_has_img:
-                    _pptx_mark_decorative(shape)
-                    count += 1
+            if shape.has_text_frame and shape.text_frame.text.strip():
+                continue
+            _pptx_mark_decorative(shape)
+            count += 1
     return count
 
 def fix_pptx_hyperlinks(prs):
@@ -1301,38 +1311,83 @@ def fix_pptx_table_headers(prs):
                 count += 1
     return count
 
-def _pptx_slide_bg(slide):
-    """Best-effort slide background RGB. Returns (255,255,255) if unknown."""
+_PPTX_THEME_RT = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme'
+_PPTX_FILL_TAGS = {f'{{{NSMAP["a"]}}}{t}' for t in ('noFill', 'solidFill', 'gradFill', 'blipFill', 'pattFill', 'grpFill')}
+_PPTX_LUM_MODS = {'lumMod', 'lumOff'}
+_DML_PERCENT = 100000
+_WHITE = (255, 255, 255)
+
+def _pptx_color(el, scheme):
+    """RGB of a DrawingML color element; None unless it is srgbClr, sysClr or a known schemeClr whose only
+    modifiers are lumMod/lumOff."""
+    kind = etree.QName(el).localname
+    if kind == 'srgbClr': rgb = _hex_to_rgb(el.get('val', ''))
+    elif kind == 'sysClr': rgb = _hex_to_rgb(el.get('lastClr', ''))
+    elif kind == 'schemeClr': rgb = scheme.get(el.get('val'))
+    else: return None
+    mods = {etree.QName(m).localname: m.get('val') for m in el}
+    if rgb is None or not mods.keys() <= _PPTX_LUM_MODS: return None
+    if not mods: return rgb
+    h, l, s = colorsys.rgb_to_hls(*(c / 255 for c in rgb))
+    l = l * int(mods.get('lumMod', _DML_PERCENT)) / _DML_PERCENT + int(mods.get('lumOff', 0)) / _DML_PERCENT
+    return tuple(round(c * 255) for c in colorsys.hls_to_rgb(h, max(0.0, min(1.0, l)), s))
+
+def _pptx_scheme(slide):
+    """({scheme color name: rgb} with the slide's color map applied, theme root element)."""
     A = NSMAP['a']
-    bg = slide._element.find(f'.//{{{_PPTX_P}}}bg')
-    if bg is not None:
-        bgPr = bg.find(f'{{{_PPTX_P}}}bgPr')
-        if bgPr is not None:
-            sf = bgPr.find(f'{{{A}}}solidFill')
-            if sf is not None:
-                srgb = sf.find(f'{{{A}}}srgbClr')
-                if srgb is not None:
-                    rgb = _hex_to_rgb(srgb.get('val', 'FFFFFF'))
-                    if rgb:
-                        return rgb
-    return (255, 255, 255)
+    master = slide.slide_layout.slide_master
+    theme = etree.fromstring(master.part.part_related_by(_PPTX_THEME_RT).blob)
+    slots = {etree.QName(s).localname: _pptx_color(s[0], {}) for s in theme.find(f'.//{{{A}}}clrScheme') if len(s)}
+    override = slide._element.find(f'{{{_PPTX_P}}}clrMapOvr/{{{A}}}overrideClrMapping')
+    mapping = (override if override is not None else master._element.find(f'{{{_PPTX_P}}}clrMap')).attrib
+    return {**slots, **{alias: slots.get(slot) for alias, slot in mapping.items()}}, theme
+
+def _pptx_solid(fill, scheme):
+    """(paints, rgb) of a DrawingML fill: noFill paints nothing; rgb is None unless the fill is a resolvable solid."""
+    A = NSMAP['a']
+    if fill.tag == f'{{{A}}}noFill': return False, None
+    if fill.tag == f'{{{A}}}solidFill' and len(fill): return True, _pptx_color(fill[0], scheme)
+    return True, None
+
+def _pptx_paint(fill_parent, ref, scheme, theme):
+    """(paints, rgb) of the fill inside fill_parent (spPr or bgPr), else of the theme fill style that ref (fillRef or
+    bgRef: idx 1-999 fillStyleLst, 1001+ bgFillStyleLst, with the ref's color as phClr) points at."""
+    A = NSMAP['a']
+    fill = next((c for c in fill_parent if c.tag in _PPTX_FILL_TAGS), None) if fill_parent is not None else None
+    if fill is not None: return _pptx_solid(fill, scheme)
+    idx = int(ref.get('idx', '0')) if ref is not None else 0
+    if idx == 0: return False, None
+    lst, pos = ('bgFillStyleLst', idx - 1001) if idx > 1000 else ('fillStyleLst', idx - 1)
+    styles = theme.find(f'.//{{{A}}}{lst}')
+    if styles is None or pos >= len(styles): return True, None
+    ph = _pptx_color(ref[0], scheme) if len(ref) else None
+    return _pptx_solid(styles[pos], {**scheme, 'phClr': ph})
+
+def _pptx_slide_bg(slide, scheme, theme):
+    """Background RGB from the first of slide, layout and master that sets p:bg (white when none does or it is
+    unfilled); None when it is not a resolvable solid color."""
+    for owner in (slide, slide.slide_layout, slide.slide_layout.slide_master):
+        bg = owner._element.find(f'{{{_PPTX_P}}}cSld/{{{_PPTX_P}}}bg')
+        if bg is not None:
+            paints, rgb = _pptx_paint(bg.find(f'{{{_PPTX_P}}}bgPr'), bg.find(f'{{{_PPTX_P}}}bgRef'), scheme, theme)
+            return rgb if paints else _WHITE
+    return _WHITE
 
 def fix_pptx_contrast(prs):
-    """Fix low-contrast text in PPTX slides."""
+    """Fix low-contrast srgbClr text runs against their highlight, shape fill or the slide background.
+    Returns (runs recolored, 0-based indices of slides with such runs over a background that could not be resolved)."""
     A = NSMAP['a']
     NORMAL, LARGE = 4.5, 3.0
-    count = 0
-    for slide in prs.slides:
-        bg = _pptx_slide_bg(slide)
+    count, unresolved = 0, []
+    for si, slide in enumerate(prs.slides):
+        scheme, theme = _pptx_scheme(slide)
+        bg = _pptx_slide_bg(slide, scheme, theme)
         for shape in _iter_pptx_shapes(slide.shapes):
             if not shape.has_text_frame:
                 continue
-            local_bg = bg
-            sp_fill = shape._element.find(f'.//{{{A}}}spPr/{{{A}}}solidFill/{{{A}}}srgbClr')
-            if sp_fill is not None:
-                rgb = _hex_to_rgb(sp_fill.get('val', ''))
-                if rgb:
-                    local_bg = rgb
+            paints, rgb = _pptx_paint(shape._element.find(f'{{{_PPTX_P}}}spPr'),
+                                      shape._element.find(f'{{{_PPTX_P}}}style/{{{A}}}fillRef'), scheme, theme)
+            local_bg = rgb if paints else bg
             for para in shape.text_frame.paragraphs:
                 for run in para.runs:
                     if not run.text.strip():
@@ -1349,6 +1404,12 @@ def fix_pptx_contrast(prs):
                     fg = _hex_to_rgb(srgb.get('val', ''))
                     if fg is None:
                         continue
+                    hl = rPr.find(f'{{{A}}}highlight')
+                    run_bg = _pptx_color(hl[0], scheme) if hl is not None and len(hl) else local_bg
+                    if run_bg is None:
+                        if si not in unresolved:
+                            unresolved.append(si)
+                        continue
                     sz_raw = rPr.get('sz')
                     sz = None
                     if sz_raw:
@@ -1359,30 +1420,32 @@ def fix_pptx_contrast(prs):
                     is_bold = rPr.get('b') == '1'
                     large = (sz is not None and sz >= 1800) or (is_bold and sz is not None and sz >= 1400)
                     target = LARGE if large else NORMAL
-                    if _contrast_ratio(_relative_luminance(*fg), _relative_luminance(*local_bg)) >= target:
+                    if _contrast_ratio(_relative_luminance(*fg), _relative_luminance(*run_bg)) >= target:
                         continue
-                    new = _adjust_color_for_contrast(fg, local_bg, target)
+                    new = _adjust_color_for_contrast(fg, run_bg, target)
                     srgb.set('val', _rgb_to_hex(*new))
                     count += 1
-    return count
+    return count, unresolved
+
+_PPTX_TITLE_PH_TYPES = ('title', 'ctrTitle')
+
+def _pptx_slide_title(slide):
+    """Text of the slide's first title or center-title placeholder that has text, '' when none does."""
+    # shapes.title only finds idx 0; some decks give the title placeholder another idx
+    for shape in slide.placeholders:
+        if (shape._element.ph.get('type') in _PPTX_TITLE_PH_TYPES and shape.has_text_frame
+                and shape.text_frame.text.strip()):
+            return shape.text_frame.text.strip()
+    return ''
 
 def check_pptx_slide_titles(prs):
     """Returns list of 0-based slide indices missing titles."""
-    missing = []
-    for i, slide in enumerate(prs.slides):
-        t = slide.shapes.title
-        if t is None or not t.text.strip():
-            missing.append(i)
-    return missing
+    return [i for i, slide in enumerate(prs.slides) if not _pptx_slide_title(slide)]
 
 def set_pptx_title(prs, title=None):
     """Set document title from first slide title or provided title."""
     if not title:
-        for slide in prs.slides:
-            t = slide.shapes.title
-            if t is not None and t.text.strip():
-                title = t.text.strip()
-                break
+        title = next((t for t in map(_pptx_slide_title, prs.slides) if t), None)
     if not title:
         return None
     prs.core_properties.title = title
@@ -1562,11 +1625,22 @@ def prompt_pptx_alt_text(unmatched):
         tk_root.destroy()
     return set_count, dec_count
 
+@contextlib.contextmanager
+def _zip_crc_unchecked():
+    """Let zipfile read entries whose stored CRC is wrong (corrupt embedded media in some decks)."""
+    orig = zipfile.ZipExtFile._update_crc
+    zipfile.ZipExtFile._update_crc = lambda self, data: None
+    try:
+        yield
+    finally:
+        zipfile.ZipExtFile._update_crc = orig
+
 def _pptx_copy_and_patch(input_path, output_path, prs):
     """Save PPTX, falling back to a zip-copy approach for corrupt files.
 
     Normal prs.save() reads every zip entry including corrupt media.
-    The fallback copies good entries verbatim and overlays modified XML.
+    The fallback copies every other entry as stored (bad CRC ignored) and overlays the parts python-pptx
+    holds; an entry that still cannot be read stops the save.
     """
     try:
         prs.save(output_path)
@@ -1586,10 +1660,8 @@ def _pptx_copy_and_patch(input_path, output_path, prs):
                 if item.filename in modified:
                     zout.writestr(item, modified.pop(item.filename))
                 else:
-                    try:
+                    with _zip_crc_unchecked():
                         zout.writestr(item, zin.read(item.filename))
-                    except Exception:
-                        pass
             for name, blob in modified.items():
                 zout.writestr(name, blob)
 
@@ -1600,12 +1672,8 @@ def _open_pptx(input_path):
         return Presentation(input_path)
     except zipfile.BadZipFile:
         pass
-    _orig = zipfile.ZipExtFile._update_crc
-    zipfile.ZipExtFile._update_crc = lambda self, data: None
-    try:
+    with _zip_crc_unchecked():
         prs = Presentation(input_path)
-    finally:
-        zipfile.ZipExtFile._update_crc = _orig
     print("  Warning: file has corrupt media — CRC check bypassed")
     return prs
 
@@ -1631,9 +1699,12 @@ def process_pptx(input_path, output_path, title=None):
     th = fix_pptx_table_headers(prs)
     if th:
         print(f"  Tables: {th} header row(s) marked")
-    cc = fix_pptx_contrast(prs)
+    cc, unresolved = fix_pptx_contrast(prs)
     if cc:
         print(f"  Contrast: {cc} text color(s) adjusted for WCAG AA")
+    if unresolved:
+        print(f"  Contrast: slides {', '.join(str(i + 1) for i in unresolved)} not checked "
+              f"(text over a gradient, picture or other non-solid background)")
     missing = check_pptx_slide_titles(prs)
     if missing:
         nums = ', '.join(str(i + 1) for i in missing[:10])
