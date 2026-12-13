@@ -2,16 +2,29 @@
 """Batch accessibility fixer — queues a folder of files and processes them
 one at a time through fix_accessibility. Auto-advances to the next file
 after each completes. Pauses only when user input is needed (alt text,
-visual region editor)."""
+visual region editor). Legacy .doc files are saved as .docx through Word
+first, so their output is .docx."""
 
 import os
 import sys
 import time
 import argparse
+import tempfile
 import traceback
 
+import win32com.client
 
-def find_files(input_dir, extensions=('.pdf', '.docx', '.doc')):
+from fix_accessibility import process_docx, process_pptx, fix_pdf
+
+SUPPORTED_EXTENSIONS = ('.pdf', '.docx', '.doc', '.pptx')
+OUTPUT_EXTENSIONS = {'.doc': '.docx'}
+WD_FORMAT_XML_DOCUMENT = 16
+WD_ALERTS_NONE = 0
+WD_DO_NOT_SAVE_CHANGES = 0
+MSO_AUTOMATION_SECURITY_FORCE_DISABLE = 3
+
+
+def find_files(input_dir, extensions=SUPPORTED_EXTENSIONS):
     """Walk input_dir and return sorted list of matching files."""
     files = []
     for root, _, fns in os.walk(input_dir):
@@ -23,23 +36,42 @@ def find_files(input_dir, extensions=('.pdf', '.docx', '.doc')):
 
 
 def make_output_path(input_path, input_dir, output_dir):
-    """Mirror input directory structure in output directory."""
-    rel = os.path.relpath(input_path, input_dir)
-    out = os.path.join(output_dir, rel)
+    """Mirror input directory structure in output directory (.doc inputs become .docx)."""
+    stem, ext = os.path.splitext(os.path.relpath(input_path, input_dir))
+    out = os.path.join(output_dir, stem + OUTPUT_EXTENSIONS.get(ext.lower(), ext))
     os.makedirs(os.path.dirname(out), exist_ok=True)
     return out
 
 
+def convert_doc_to_docx(doc_path, docx_path):
+    """Save a legacy .doc as .docx through Word, opened read-only with macros disabled."""
+    word = win32com.client.DispatchEx('Word.Application')
+    try:
+        word.Visible = False
+        word.DisplayAlerts = WD_ALERTS_NONE
+        word.AutomationSecurity = MSO_AUTOMATION_SECURITY_FORCE_DISABLE
+        doc = word.Documents.Open(os.path.abspath(doc_path), False, True, False)
+        try:
+            doc.SaveAs2(os.path.abspath(docx_path), WD_FORMAT_XML_DOCUMENT)
+        finally:
+            doc.Close(WD_DO_NOT_SAVE_CHANGES)
+    finally:
+        word.Quit()
+
+
 def process_one(input_path, output_path, ext):
     """Process a single file. Returns (status, message)."""
-    from fix_accessibility import process_docx, fix_pdf
-
     if ext == '.pdf':
         fix_pdf(input_path, output_path)
     elif ext == '.docx':
         process_docx(input_path, output_path)
+    elif ext == '.pptx':
+        process_pptx(input_path, output_path)
     elif ext == '.doc':
-        return 'skipped', 'Legacy .doc format — convert to .docx first'
+        with tempfile.TemporaryDirectory() as tmp:
+            docx_path = os.path.join(tmp, os.path.basename(output_path))
+            convert_doc_to_docx(input_path, docx_path)
+            process_docx(docx_path, output_path)
     else:
         return 'skipped', f'Unsupported extension: {ext}'
     return 'ok', None
@@ -66,7 +98,7 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    exts = ('.pdf', '.docx', '.doc')
+    exts = SUPPORTED_EXTENSIONS
     if args.pdf_only:
         exts = ('.pdf',)
     elif args.docx_only:
